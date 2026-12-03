@@ -4,7 +4,7 @@
 
 - **Immutable releases**: Once a version is released, it cannot be changed
 - **Signed artifacts**: Release binaries are signed where the platform has a
-  signing scheme we've set up (macOS today; Windows is #158)
+  signing scheme we've set up (macOS and Windows)
 - **Reproducible builds**: Same commit = same output, apart from the
   translations (see [Translations](#translations))
 - **Multi-platform**: Build and test on macOS, Windows, Linux
@@ -13,22 +13,33 @@
 
 ## Workflow: CI
 
-Everything runs in one workflow,
+Everything but the actions lockfile check runs in one workflow,
 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml); there is no
 separate release workflow. It runs on every pull request, on every push to
 `main`, daily on `main` for the audits alone, and by hand to make a release. The workflow file is the reference for
 the jobs and their steps; in short:
 
-- **Audit** jobs check `package-lock.json` (`npm audit`) and `Cargo.lock`
+- **Audit** jobs check `pnpm-lock.yaml` (`pnpm audit`) and `Cargo.lock`
   (`cargo audit`) for known vulnerabilities. On a pull request, `cargo audit`
   only runs when the pull request changes `Cargo.lock`.
 - **zizmor** lints the workflow itself.
+- **Actions lockfile**: every action the workflows use, also inside
+  `.github/actions/` and inside other actions, is pinned to a commit in
+  `.github/workflows/actions.lock`. A separate workflow,
+  [`actions-lock.yml`](../../.github/workflows/actions-lock.yml), runs
+  `gh actions-lock --verify` on every pull request. The workflows keep their
+  SHA pins too. After changing a workflow or action, run
+  `gh actions-lock --no-narrow`; without `--no-narrow`, it rewrites the SHA
+  pins into tags. Renovate regenerates the lockfile when it updates an action.
 - **Lint** jobs run ESLint, Prettier, the TypeScript type check, the
   localization catalog check, `cargo fmt`, `cargo shear` and Clippy (on all
   three platforms, since the disk code is split per OS).
 - **Test** jobs run the frontend unit tests, the Playwright E2E tests in
   Chromium and WebKit (each split across three jobs), and the Rust tests on
   all three platforms. Frontend and Linux backend coverage go to Codecov.
+  `test-windows-signing` runs the Windows signing script against a mock
+  signer and compiles NSIS fixtures for its failure handling, without
+  signing anything (see [Windows signing](../windows-signing.md#tests)).
 - **Translations** uploads the English catalog to Lokalise and downloads the
   translations for the build jobs, on `main` only (see
   [Translations](#translations)).
@@ -37,38 +48,56 @@ the jobs and their steps; in short:
   the macOS build is signed and notarized (see
   [Required Secrets](#required-secrets)). Release runs also build the
   updates the installer updates itself with, and sign them.
+- **Sign** bundles and signs the Windows build on pushes to `main` and in
+  release runs, and uploads the installer (see
+  [Windows signing](../windows-signing.md)). The Windows build job only
+  compiles then; pull request builds bundle unsigned in the build job, and
+  so do release runs started with **Sign the Windows installer** unchecked
+  (see [Releasing without signing](../windows-signing.md#releasing-without-signing)).
 
 A new push to a pull request cancels the run for the push before it. Only
 runs on `main` save the cargo and apt caches; pull requests restore them but
 don't write their own, so they don't push `main`'s caches out of the 10 GB
-GitHub keeps per repository.
+GitHub keeps per repository. The macOS and Windows build jobs use no cargo
+cache at all: on `main` their output is signed, so they compile everything
+themselves and save nothing for pull requests to restore.
 
 ---
 
 ## Translations
 
 The community translates `src/localization/en.json` in the installer's
-[Lokalise](https://lokalise.com/) project. On pushes to `main` and in release
-runs, the `translations` job:
+[Lokalise](https://lokalise.com/) project, together with the live USB stick's
+`crates/hai-live/locales/en.json`. On pushes to `main` and in release runs,
+the `translations` job:
 
-1. uploads `en.json`, with its ICU placeholders and plurals kept as written,
-   and deletes the keys it no longer has, unless `main` has moved on to a
-   newer commit (so re-running an older run can't put back English that
-   `main` has changed since);
+1. uploads both `en.json` files as one catalog, with their ICU placeholders
+   and plurals kept as written, and deletes the keys they no longer have,
+   unless `main` has moved on to a newer commit (so re-running an older run
+   can't put back English that `main` has changed since). One file, because
+   Lokalise's cleanup deletes every key an upload leaves out; the stick's keys
+   all start with `live.`, so the two never overwrite each other;
 2. downloads every verified translation, leaves out those whose English in
    Lokalise isn't this commit's (once `main` has changed it, as for a re-run
-   of an older run), and names each catalog after its language tag, with
-   `zh-Hans` and `zh-Hant` for Lokalise's `zh_CN` and `zh_TW`;
-3. runs `npm run localization:check` on them, which drops each message whose
+   of an older run), names each catalog after its language tag, with
+   `zh-Hans` and `zh-Hant` for Lokalise's `zh_CN` and `zh_TW`, and puts
+   the `live.*` keys in `crates/hai-live/locales/` instead;
+3. runs `pnpm run localization:check` on them, which drops each message whose
    key `en.json` doesn't have, whose placeholders don't match the English, or
    that isn't valid ICU, with a warning on the run, so it shows the English
    until it's fixed in Lokalise, and removes languages with nothing
-   translated;
+   translated. `pnpm run localization:check:live` does the same for the
+   stick, and also drops a message with a character its console font lacks
+   (so CJK and right-to-left scripts stay English there) and a language
+   without `live.language_name`, which its language picker lists. Then
+   `scripts/check-live-screens.mjs` runs hai-live's own catalog tests on
+   what's left, and drops a language whose text doesn't fit a screen of the
+   smallest console, 80x25;
 4. names a language's only regional catalog left after the language: `pt` for
    `pt-BR` while it's the only Portuguese, so every Portuguese locale finds
    it, and `pt-BR` once `pt_PT` has usable translations too;
-5. uploads them as the `translations` artifact, which each build job puts next
-   to `en.json` before it builds.
+5. uploads both folders as the `translations` artifact, which each build job
+   puts back in place before it builds the app and hai-live.
 
 Pull requests don't run the job, so translators only see reviewed copy, and
 their builds are English only. A build ships the translations Lokalise had
@@ -140,7 +169,7 @@ A release run differs from a push to `main` in these ways:
   alpha. The build and release jobs wait for the `version` job, so nothing is
   built if a check fails. Who may publish is limited separately, by the tag
   rulesets (see [Immutable Release Protections](#immutable-release-protections)).
-- **No caches:** no job restores the npm, cargo, apt or Playwright cache, so
+- **No caches:** no job restores the pnpm, cargo, apt or Playwright cache, so
   the installers and the tests that gate them never depend on what another
   run wrote.
 - **Version:** the `version` job picks the version once, and each build job
@@ -150,14 +179,17 @@ A release run differs from a push to `main` in these ways:
   macOS app as a `.app.tar.gz`, the NSIS installer, the `.deb`, the `.rpm`
   and the AppImage) and signs it with the update key from the `release`
   environment, so the Windows and Linux build jobs bind to that environment
-  too. Other builds leave the updates out, as `tauri.conf.json` does.
+  too. The Windows update is the signed installer, so `sign-windows` builds
+  and signs it instead of the Windows build job. Other builds leave the
+  updates out, as `tauri.conf.json` does.
 - **Release job:** runs in every release run that isn't cancelled, and fails
   first thing, naming the jobs, unless every job it waits for passed,
   translations included, so a release is never skipped without an error or
-  made English only. Then it downloads the installers the build jobs uploaded,
-  writes
-  `latest.json` (`scripts/updater-manifest.mjs`), which lists the update and
-  signature of each platform for the installers' update check, creates a
+  made English only. The one exception is `sign-windows`, which may be
+  skipped when the run has Windows signing turned off. Then it downloads the
+  installers the build jobs uploaded, writes `latest.json`
+  (`scripts/updater-manifest.mjs`), which lists the update and signature of
+  each platform for the installers' update check, creates a
   signed [SLSA build provenance](https://slsa.dev/provenance/) attestation for
   each installer with `actions/attest`, and creates the release with
   `gh release create`. There is no `SHA256SUMS` file: GitHub records the
@@ -178,8 +210,10 @@ Alphas and betas are marked as prereleases.
 
 ### Release notes
 
-Each release starts with a fixed note in the workflow (that the Windows installer
-isn't signed yet), followed by GitHub's
+Each release starts with a fixed note in the workflow (that SmartScreen may
+still warn about the signed Windows installer while it builds up reputation,
+or, with Windows signing turned off, that the Windows installer is unsigned),
+followed by GitHub's
 [generated release notes](https://docs.github.com/en/repositories/releasing-projects-on-github/automatically-generated-release-notes):
 the pull requests merged since the previous release, grouped by label as
 configured in [`.github/release.yml`](../../.github/release.yml). They start
@@ -202,7 +236,7 @@ names into dots on upload, so the release job does that first, and
 | File | Platform |
 |------|----------|
 | `Home.Assistant.Installer_<version>_universal.dmg` | macOS, signed and notarized |
-| `Home.Assistant.Installer_<version>_x64-setup.exe` | Windows (NSIS), not signed yet (#158) |
+| `Home.Assistant.Installer_<version>_x64-setup.exe` | Windows (NSIS), signed |
 | `Home.Assistant.Installer_<version>_amd64.deb` | Linux |
 | `Home.Assistant.Installer-<version>-1.x86_64.rpm` | Linux |
 | `Home.Assistant.Installer_<version>_amd64.AppImage` | Linux |
@@ -305,8 +339,14 @@ way.
 The workflow uses no repository secrets.
 
 Secrets of the protected `release` environment, which only `main` may deploy
-to. The macOS build job binds to this environment on pushes to `main` and in
-release runs, signs and notarizes the app and the DMG, and uploads the result.
+to. The macOS build job and the `sign-windows` job bind to this environment
+on pushes to `main` and in release runs; macOS signs and notarizes the app
+and the DMG, `sign-windows` signs the Windows app and installer, and both
+upload the result. Windows signing needs no credential, only the
+`AZURE_CLIENT_ID` and `AZURE_TENANT_ID` secrets of the environment, which just
+identify the app, and the OIDC token of `sign-windows`, the only job allowed
+to request one (see
+[Windows signing](../windows-signing.md)).
 Pull request builds don't reference the environment and stay unsigned. The
 `translations` job binds to it too, so only `main` can use the Lokalise
 token.
@@ -335,7 +375,7 @@ a key that doesn't match the public key.
 
 The App Store Connect API key only needs the Developer role; it is used for
 notarization alone. The job compiles with `tauri build --no-bundle` and only
-then runs `tauri bundle` with the `APPLE_*` variables, so no npm or cargo build
+then runs `tauri bundle` with the `APPLE_*` variables, so no pnpm or cargo build
 script ever has the credentials in its environment. Tauri reads the variables
 itself: it imports the certificate into a temporary keychain, signs the app
 with the hardened runtime, notarizes and staples it, and signs the DMG. The
@@ -349,7 +389,9 @@ runs the one inside the update.
 ## Release Process
 
 1. Go to **Actions → CI → Run workflow**, keep the branch at `main`, choose the
-   channel and run it
+   channel and run it. Leave **Sign the Windows installer** checked unless
+   Windows signing is broken (see
+   [Releasing without signing](../windows-signing.md#releasing-without-signing))
 2. CI tests, builds and signs everything and creates the release as a draft;
    the run's summary names the version
 3. Finish the draft: add the release image, review the notes and assets, and

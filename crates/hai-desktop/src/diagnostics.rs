@@ -118,10 +118,14 @@ pub fn describe(error: &hai_core::Error) -> String {
     // name may hold an apostrophe, so only one before a non-word character
     // closes it.
     if let ProxmoxApi(_) = error {
-        static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\B'.*?'\B").unwrap());
-        line = QUOTED.replace_all(&line, "'<name>'").into_owned();
+        line = hide_quoted_proxmox_names(&line);
     }
     shorten(line)
+}
+
+fn hide_quoted_proxmox_names(text: &str) -> String {
+    static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\B'.*?'\B").unwrap());
+    QUOTED.replace_all(text, "'<name>'").into_owned()
 }
 
 /// Replace a user-named parameter with `<name>`, also in a message that is
@@ -129,6 +133,14 @@ pub fn describe(error: &hai_core::Error) -> String {
 fn hide_name(name: &str, value: &mut Value) {
     if USER_NAMED.contains(&name) {
         *value = "<name>".into();
+    } else if name == "reason" {
+        if let Some(reason) = value.as_str() {
+            *value = hide_quoted_proxmox_names(reason).into();
+        } else if let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) {
+            for (name, value) in params {
+                hide_name(name, value);
+            }
+        }
     } else if let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) {
         for (name, value) in params {
             hide_name(name, value);
@@ -899,7 +911,7 @@ mod tests {
                 .any(|pair| pair.iter().all(|line| line.ends_with(cause))),
             "{tail:?}"
         );
-        assert!(!tail.join("\n").contains("rust error: Operation cancelled"));
+        assert!(!tail.join("\n").contains("rust error: Operation canceled"));
         // A retry has its cause next to its own failure
         let before = logged();
         for _ in 0..2 {
@@ -1025,6 +1037,38 @@ mod tests {
     }
 
     #[test]
+    fn proxmox_rejection_reasons_hide_quoted_names_in_diagnostics() {
+        let rejected = hai_core::Error::ProxmoxActionRequired(hai_core::message!(
+            "backend.proxmox.vm_create_rejected",
+            vm_id = 100,
+            reason = "storage 'family-private' does not support content type 'images'",
+        ));
+        let rejected = describe(&rejected);
+        assert!(
+            rejected.contains("does not support content type"),
+            "{rejected}"
+        );
+        assert!(!rejected.contains("family-private"), "{rejected}");
+
+        let left_behind = hai_core::Error::ProxmoxActionRequired(hai_core::message!(
+            "backend.proxmox.image_left_behind",
+            reason = hai_core::message!(
+                "backend.proxmox.vm_create_rejected",
+                vm_id = 100,
+                reason = "storage 'family-private' does not support content type 'images'",
+            ),
+            volume = "local:import:hai-image.qcow2",
+            node = "pve",
+        ));
+        let left_behind = describe(&left_behind);
+        assert!(
+            left_behind.contains("does not support content type"),
+            "{left_behind}"
+        );
+        assert!(!left_behind.contains("family-private"), "{left_behind}");
+    }
+
+    #[test]
     // Other tests clear the shared tail, or record setup statuses of their own
     #[serial_test::serial]
     fn setup_status_records_its_changes_as_fixed_categories() {
@@ -1135,63 +1179,48 @@ mod tests {
         assert_eq!(format!("{error:?}"), "Unrecognized");
     }
 
+    /// Every code a command can send, read from the source. A list kept by
+    /// hand is how new codes ended up without a category before.
+    fn command_error_codes() -> std::collections::BTreeSet<String> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut codes = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            // command_error.rs builds its codes as `Self::new("code"` and in the
+            // `=> ("code", ...)` table; everything else uses `CommandError::`
+            let mut calls = vec!["CommandError::new(", "CommandError::with_message("];
+            if path.ends_with("command_error.rs") {
+                calls.extend(["Self::new(", "Self::with_message(", "=> ("]);
+            }
+            for call in calls {
+                for (at, _) in source.match_indices(call) {
+                    let Some(rest) = source[at + call.len()..].trim_start().strip_prefix('"')
+                    else {
+                        continue;
+                    };
+                    let code = &rest[..rest.find('"').unwrap()];
+                    if code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+                        codes.insert(code.to_string());
+                    }
+                }
+            }
+        }
+        codes
+    }
+
     #[test]
     fn every_command_error_code_has_a_category() {
-        // The codes in command_error.rs and the ones commands.rs and
-        // updates.rs create themselves
-        for code in [
-            "network",
-            "io",
-            "device_not_found",
-            "device_busy",
-            "checksum_mismatch",
-            "permission_denied",
-            "disk_service_unavailable",
-            "cancelled",
-            "proxmox_api",
-            "proxmox_action_required",
-            "proxmox_session_expired",
-            "proxmox_certificate_changed",
-            "proxmox_two_factor",
-            "utm",
-            "utm_operation_uncertain",
-            "utm_vm_created",
-            "utm_vm_name_taken",
-            "drive_disconnected",
-            "write_protected",
-            "unsupported_sector_size",
-            "unsupported_platform",
-            "json",
-            "invalid_config",
-            "rate_limited",
-            "download_failed",
-            "not_enough_space",
-            "extraction_failed",
-            "verification_failed",
-            "image_too_large",
-            "drive_too_small",
-            "drive_io",
-            "drive_verification_failed",
-            "drive_check_failed",
-            "drive_in_system_use",
-            "temporary_image_unavailable",
-            "operation_in_progress",
-            "internal",
-            "hai_live_missing",
-            "hai_live_invalid",
-            "release_unavailable",
-            "image_build_failed",
-            "file_exists",
-            "invalid_file_name",
-            "file_name_not_portable",
-            "folder_not_found",
-            "folder_in_cache",
-            "folder_name_taken",
-            "relaunch_cancelled",
-            "update_failed",
-            "installer_updating",
-        ] {
-            let category = serde_json::from_value::<ErrorCategory>(code.into()).unwrap();
+        let codes = command_error_codes();
+        // A scan that finds nothing would pass anything
+        for known in ["network", "internal", "image_too_large", "hai_live_missing"] {
+            assert!(codes.contains(known), "{known} not found in {codes:?}");
+        }
+        for code in codes {
+            let category = serde_json::from_value::<ErrorCategory>(code.as_str().into()).unwrap();
             assert!(
                 !matches!(category, ErrorCategory::Unrecognized),
                 "{code} has no category"

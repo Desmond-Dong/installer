@@ -20,7 +20,6 @@ import { ejectStep } from "../../utils/drive-selection.js";
 import "../../components/install-success.js";
 
 const INSTALLATION_GUIDES: Record<string, string> = {
-  "rpi3-64": RASPBERRY_PI_GUIDE_URL,
   "rpi4-64": RASPBERRY_PI_GUIDE_URL,
   "rpi5-64": RASPBERRY_PI_GUIDE_URL,
   "odroid-c2": ODROID_GUIDE_URL,
@@ -80,19 +79,23 @@ export class SuccessView extends LitElement {
           isMiniPc
             ? localize("views.sbc.success_view.step_minipc_install_drive")
             : supportsDirectUsb
-              ? html`${deviceName
-                  ? localize(
-                      "views.sbc.success_view.step_insert_or_disconnect",
-                      { device: deviceName }
-                    )
-                  : localize(
-                      "views.sbc.success_view.step_insert_or_disconnect_generic"
-                    )}
-                ${board === "odroid-m1s"
-                  ? localize(
-                      "views.sbc.success_view.remove_the_emmc2ums_sd_card"
-                    )
-                  : localize("views.sbc.success_view.step_boot_switch_to_mmc")}`
+              ? html`${
+                  deviceName
+                    ? localize(
+                        "views.sbc.success_view.step_insert_or_disconnect",
+                        { device: deviceName }
+                      )
+                    : localize(
+                        "views.sbc.success_view.step_insert_or_disconnect_generic"
+                      )
+                }
+                ${
+                  board === "odroid-m1s"
+                    ? localize(
+                        "views.sbc.success_view.remove_the_emmc2ums_sd_card"
+                      )
+                    : localize("views.sbc.success_view.step_boot_switch_to_mmc")
+                }`
               : deviceName
                 ? localize("views.sbc.success_view.step_insert_storage", {
                     device: deviceName,

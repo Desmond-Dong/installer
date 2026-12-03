@@ -81,6 +81,37 @@ fn request_error(error: reqwest::Error, context: &str) -> Error {
         .unwrap_or_else(|| Error::ProxmoxApi(format!("{}: {}", context, error)))
 }
 
+/// The longest reason from Proxmox a message shows
+const MAX_REASON_CHARS: usize = 300;
+
+/// Proxmox's own words for a rejected request: the message in its JSON answer
+/// and the parameters it names, or the status when it gave neither. Never
+/// the raw body, which a proxy in between may fill with a whole page.
+fn proxmox_reason(status: reqwest::StatusCode, body: &str) -> String {
+    let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+
+    let mut parts = Vec::new();
+    if let Some(message) = json.get("message").and_then(|value| value.as_str()) {
+        parts.push(message.trim().trim_end_matches('.').to_string());
+    }
+    if let Some(errors) = json.get("errors").and_then(|value| value.as_object()) {
+        for (parameter, problem) in errors {
+            let problem = problem
+                .as_str()
+                .map_or_else(|| problem.to_string(), str::to_string);
+            parts.push(format!("{parameter}: {}", problem.trim()));
+        }
+    }
+    parts.retain(|part| !part.is_empty());
+
+    let reason = if parts.is_empty() {
+        status.to_string()
+    } else {
+        parts.join("; ")
+    };
+    reason.chars().take(MAX_REASON_CHARS).collect()
+}
+
 /// Parse a Proxmox version string like "8.4.1" into (major, minor, patch).
 fn parse_version(version_str: &str) -> Option<(u32, u32, u32)> {
     let parts: Vec<&str> = version_str.split('.').collect();
@@ -753,8 +784,9 @@ fn check_disk_storage(
 async fn ensure_vm_id_free(session: &ProxmoxSession, vm_id: u32) -> Result<()> {
     let response = send_nextid_request(session, Some(vm_id)).await?;
 
-    // Also runs right before the upload, after a download that can outlast the
-    // ticket: an expired one is already an error by now
+    // Also runs right before the upload and right before the create, after a
+    // download and an upload that can outlast the ticket: an expired one is
+    // already an error by now
     let status = response.status();
     if status.is_success() {
         return Ok(());
@@ -1110,15 +1142,14 @@ enum TaskPoll {
 /// arrive and the connection still drop before the body does, which is the
 /// same hiccup as a failed request.
 async fn poll_task_status(api: &Api<'_>, url: &str) -> Result<TaskPoll> {
-    let response = match api.get(url).send().await {
+    let response = match send(api.get(url), "Failed to check task status").await {
         Ok(response) => response,
-        Err(error) => {
-            return match request_error(error, "Failed to check task status") {
-                // A changed certificate doesn't change back by asking again.
-                Error::ProxmoxCertificateChanged => Err(Error::ProxmoxCertificateChanged),
-                error => Ok(TaskPoll::Retry(error)),
-            };
+        // Neither changes back by asking again: an expired ticket, or a
+        // changed certificate
+        Err(error @ (Error::ProxmoxSessionExpired | Error::ProxmoxCertificateChanged)) => {
+            return Err(error)
         }
+        Err(error) => return Ok(TaskPoll::Retry(error)),
     };
 
     let status = response.status();
@@ -1135,6 +1166,12 @@ async fn poll_task_status(api: &Api<'_>, url: &str) -> Result<TaskPoll> {
         // Still a rejection when its explanation got lost on the way
         Err(_) => String::new(),
     };
+
+    // The ticket ran out during a long wait. Asking again won't help, logging
+    // in again does.
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(Error::ProxmoxSessionExpired);
+    }
 
     if !status.is_success() {
         // Proxmox explains a 400 in the body ("no such task", a parameter
@@ -1421,7 +1458,9 @@ async fn upload_image_to_proxmox<P: ProgressCallback>(
     });
 
     // Wait for the upload task to complete
-    wait_for_task(session, node, &upid, 1800).await?;
+    wait_for_task(session, node, &upid, 1800)
+        .await
+        .map_err(|error| upload_unconfirmed(error, node, storage_name, filename))?;
 
     progress_callback.on_progress(FlashProgress {
         stage: FlashStage::Uploading,
@@ -1432,6 +1471,36 @@ async fn upload_image_to_proxmox<P: ProgressCallback>(
     });
 
     Ok(filename.to_string())
+}
+
+/// Proxmox accepted the upload, but didn't confirm it stored the image. The
+/// image may be left behind, and installing again uploads a new one next to
+/// it under another name, so name it. A changed certificate keeps its own
+/// error, so the user is offered to reconnect and check it.
+fn upload_unconfirmed(error: Error, node: &str, storage: &str, filename: &str) -> Error {
+    if matches!(error, Error::ProxmoxCertificateChanged) {
+        return error;
+    }
+
+    let volume = format!("{storage}:import/{filename}");
+    eprintln!("The upload task did not finish: {error}");
+
+    // The ticket ran out during the long wait for the upload task. Still a
+    // lost session, so the user is offered to log in again, with the image
+    // to delete named next to it.
+    if matches!(error, Error::ProxmoxSessionExpired) {
+        return Error::ProxmoxSessionExpiredWithGuidance(crate::message!(
+            "backend.proxmox.upload_session_expired",
+            volume = volume,
+            node = node,
+        ));
+    }
+
+    Error::ProxmoxActionRequired(crate::message!(
+        "backend.proxmox.upload_unconfirmed",
+        volume = volume,
+        node = node,
+    ))
 }
 
 /// Create a VM with the disk imported during creation.
@@ -1445,8 +1514,13 @@ async fn create_vm_with_disk(
     storage_name: &str,
     source_unused: &mut bool,
 ) -> Result<()> {
-    // Networks and ACLs can change during the download/upload.
-    if let Err(error) = ensure_bridge_access(session, config).await {
+    // Networks, ACLs and free VM IDs can all change during the download and
+    // upload, which take long enough for someone to create a VM meanwhile.
+    let still_possible = async {
+        ensure_vm_id_free(session, config.vm_id).await?;
+        ensure_bridge_access(session, config).await
+    };
+    if let Err(error) = still_possible.await {
         // No create request was sent, so the uploaded source is unused.
         *source_unused = true;
         return Err(error);
@@ -1504,6 +1578,23 @@ async fn create_vm_with_disk(
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Error::ProxmoxSessionExpired);
         }
+
+        eprintln!(
+            "Creating VM {} failed ({status}): {response_text}",
+            config.vm_id
+        );
+
+        // Proxmox said why it refused, like a storage that can't hold disks
+        // or a missing permission. Without it, installing again fails the
+        // same way with nothing that says why.
+        if *source_unused {
+            return Err(Error::ProxmoxActionRequired(crate::message!(
+                "backend.proxmox.vm_create_rejected",
+                vm_id = config.vm_id,
+                reason = proxmox_reason(status, &response_text),
+            )));
+        }
+
         return Err(Error::ProxmoxApi(format!(
             "Failed to create VM ({}): {}",
             status, response_text
@@ -1513,11 +1604,51 @@ async fn create_vm_with_disk(
     // VM creation returns a task UPID since it involves disk import
     let upid = task_upid(&response_text, "VM creation")?;
     // Deleting the source is only safe after confirmed import completion.
-    wait_for_task_completion(session, &config.node, &upid, 600, source_unused).await?;
+    wait_for_task_completion(session, &config.node, &upid, 600, source_unused)
+        .await
+        .map_err(|error| creation_failed(config, error, *source_unused))?;
 
     resize_vm_disk(session, config)
         .await
         .map_err(|error| resize_error(config, error))
+}
+
+/// The create task ended, and Proxmox reported that it failed. Its task log
+/// says why. Proxmox usually removes what it made of the VM, but not always,
+/// and installing again with its ID fails while it's there.
+///
+/// A task that didn't end, because the wait ran out or its status couldn't be
+/// read, keeps its error: Proxmox may still be importing the image, and
+/// `import_and_cleanup_image` says so and names the image it keeps.
+fn creation_failed(config: &ProxmoxVmConfig, error: Error, ended: bool) -> Error {
+    if !ended {
+        return error;
+    }
+
+    eprintln!("Creating VM {} failed: {error}", config.vm_id);
+    Error::ProxmoxActionRequired(crate::message!(
+        "backend.proxmox.vm_creation_failed",
+        vm_id = config.vm_id,
+    ))
+}
+
+/// The VM is complete, it only didn't start. Starting it in Proxmox is all
+/// that's left, so say that instead of a generic API error.
+fn start_error(config: &ProxmoxVmConfig, error: Error) -> Error {
+    // Keep their own codes, so the user is offered to reconnect. The frontend
+    // knows the VM is complete, and waits for Home Assistant on it after.
+    if matches!(
+        error,
+        Error::ProxmoxSessionExpired | Error::ProxmoxCertificateChanged
+    ) {
+        return error;
+    }
+
+    eprintln!("Starting VM {} failed: {error}", config.vm_id);
+    Error::ProxmoxActionRequired(crate::message!(
+        "backend.proxmox.vm_created_start_failed",
+        vm_id = config.vm_id,
+    ))
 }
 
 fn resize_error(config: &ProxmoxVmConfig, error: Error) -> Error {
@@ -1601,20 +1732,60 @@ async fn import_and_cleanup_image(
     )
     .await;
     // Creation was prevented/rejected or the import task stopped. Cleanup is
-    // best effort and must never replace the original installation result.
+    // best effort and must never hide why the installation failed.
     if source_unused {
-        if let Err(error) =
+        if let Err(cleanup_error) =
             delete_import_image(session, &config.node, storage_name, image_filename).await
         {
             eprintln!(
-                "Temporary import cleanup for VM {} failed: {error}",
+                "Temporary import cleanup for VM {} failed: {cleanup_error}",
                 config.vm_id
             );
+            return result
+                .map_err(|error| image_left_behind(config, storage_name, image_filename, error));
         }
         return result;
     }
 
     result.map_err(|error| import_image_kept(config, storage_name, image_filename, error))
+}
+
+/// The error for an install that stopped while the uploaded image couldn't
+/// be removed. Installing again uploads another one next to it under a new
+/// name, so name this one, next to what went wrong.
+fn image_left_behind(
+    config: &ProxmoxVmConfig,
+    storage_name: &str,
+    image_filename: &str,
+    error: Error,
+) -> Error {
+    let volume = format!("{storage_name}:import/{image_filename}");
+    match error {
+        // Installer guidance stays as is, like a VM ID taken during the
+        // upload or the reason Proxmox gave, and gets the image added
+        Error::ProxmoxActionRequired(reason) => Error::ProxmoxActionRequired(crate::message!(
+            "backend.proxmox.image_left_behind",
+            reason = reason,
+            volume = volume,
+            node = config.node,
+        )),
+        // Checking the server again right before the create failed, like
+        // Proxmox not answering: no create request was sent
+        Error::ProxmoxApi(_) => {
+            eprintln!(
+                "Checking the server before creating VM {} failed: {error}",
+                config.vm_id
+            );
+            Error::ProxmoxActionRequired(crate::message!(
+                "backend.proxmox.recheck_failed_image_left",
+                vm_id = config.vm_id,
+                volume = volume,
+                node = config.node,
+            ))
+        }
+        // Logging in again or checking the certificate comes first
+        error => error,
+    }
 }
 
 /// The error for a VM that may still be importing the uploaded image, so the
@@ -1645,22 +1816,39 @@ fn import_image_kept(
 }
 
 /// Start a VM.
+///
+/// Fails when Proxmox rejects the start, or reports that its task failed. A
+/// start it accepted but didn't confirm isn't a failure: its task may still
+/// run when the wait ends on a busy host, its status may not be readable, or
+/// the answer may name no task. The VM may well come up, and waiting for Home
+/// Assistant tells, so the install goes on.
 async fn start_vm(session: &ProxmoxSession, node: &str, vm_id: u32) -> Result<()> {
     let api = Api::new(session, 60)?;
     let url = api.node_url(node, &format!("/qemu/{vm_id}/status/start"));
-    let response_text = send_change(api.post(&url), "Failed to start VM").await?;
+    let body = send_change(api.post(&url), "Failed to start VM").await?;
 
-    // Parse the response to get the task UPID
-    let json: serde_json::Value = serde_json::from_str(&response_text)
-        .map_err(|e| Error::ProxmoxApi(format!("Failed to parse start VM response: {}", e)))?;
+    let upid = match task_upid(&body, "VM start") {
+        Ok(upid) => upid,
+        Err(error) => {
+            eprintln!("Starting VM {vm_id} was not confirmed: {error}");
+            return Ok(());
+        }
+    };
 
-    // VM start returns a task UPID
-    if let Some(upid) = json.get("data").and_then(|v| v.as_str()) {
-        // Wait for the VM start task to complete
-        wait_for_task(session, node, upid, 120).await?;
+    let mut ended = false;
+    match wait_for_task_completion(session, node, &upid, 120, &mut ended).await {
+        // Proxmox reported how the start ended, and it failed
+        Err(error) if ended => Err(error),
+        // Logging in again or checking the certificate is still needed
+        Err(error @ (Error::ProxmoxSessionExpired | Error::ProxmoxCertificateChanged)) => {
+            Err(error)
+        }
+        Err(error) => {
+            eprintln!("Starting VM {vm_id} was not confirmed: {error}");
+            Ok(())
+        }
+        Ok(()) => Ok(()),
     }
-
-    Ok(())
 }
 
 /// Get a VM's run status and, while it runs, its IP address.
@@ -1694,7 +1882,7 @@ async fn vm_status(session: &ProxmoxSession, node: &str, vm_id: u32) -> Result<V
 
     // A stopped VM has no guest agent to ask
     let ip_address = if status == "running" {
-        get_vm_ip(&api, &vm_url).await
+        get_vm_ip(&api, &vm_url).await?
     } else {
         None
     };
@@ -1704,21 +1892,33 @@ async fn vm_status(session: &ProxmoxSession, node: &str, vm_id: u32) -> Result<V
 
 /// Ask the VM's guest agent for its IP address once.
 ///
-/// Any failure means "not yet": right after boot the guest agent is often not
-/// running, so requests fail or return an error until it is.
-async fn get_vm_ip(api: &Api<'_>, vm_url: &str) -> Option<String> {
-    let response = api
+/// Most failures mean "not yet": right after boot the guest agent is often not
+/// running, so requests fail or return an error until it is. A lost session,
+/// a changed certificate or missing permission never fix themselves, so those
+/// are errors: the frontend stops waiting and says what to fix.
+async fn get_vm_ip(api: &Api<'_>, vm_url: &str) -> Result<Option<String>> {
+    let response = match api
         .get(&format!("{vm_url}/agent/network-get-interfaces"))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(response) => response,
+        Err(error) => return tls::certificate_error(&error).map_or(Ok(None), Err),
+    };
 
-    if !response.status().is_success() {
-        return None;
+    match response.status() {
+        reqwest::StatusCode::UNAUTHORIZED => Err(Error::ProxmoxSessionExpired),
+        reqwest::StatusCode::FORBIDDEN => Err(Error::ProxmoxActionRequired(crate::message!(
+            "backend.proxmox.guest_agent_denied"
+        ))),
+        // Proxmox answers 500 while the guest agent isn't running yet
+        status if !status.is_success() => Ok(None),
+        _ => Ok(response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|json| find_vm_ip(&json))),
     }
-
-    let json: serde_json::Value = response.json().await.ok()?;
-    find_vm_ip(&json)
 }
 
 /// The first reachable IPv4 address on a non-loopback interface in a guest
@@ -1868,7 +2068,9 @@ async fn create_vm<B: ReleaseSource, P: ProgressCallback>(
         total_bytes: 0,
         message: "Starting virtual machine...".to_string(),
     });
-    start_vm(session, &config.node, config.vm_id).await?;
+    start_vm(session, &config.node, config.vm_id)
+        .await
+        .map_err(|error| start_error(config, error))?;
 
     Ok(ProxmoxVmResult {
         vm_id: config.vm_id,
@@ -2467,7 +2669,7 @@ mod tests {
         }
 
         /// How a table row expects a call to end.
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         enum Outcome {
             /// Success, with this debug text
             Returns(&'static str),
@@ -2475,6 +2677,8 @@ mod tests {
             Api(&'static str),
             Action(crate::Message),
             SessionExpired,
+            /// `Error::ProxmoxSessionExpiredWithGuidance`, with this message
+            ExpiredWith(crate::Message),
         }
         use Outcome::*;
 
@@ -2487,6 +2691,9 @@ mod tests {
                     same_message(message, want)
                 }
                 (Err(Error::ProxmoxSessionExpired), SessionExpired) => true,
+                (Err(Error::ProxmoxSessionExpiredWithGuidance(message)), ExpiredWith(want)) => {
+                    same_message(message, want)
+                }
                 _ => false,
             };
             assert!(matched, "{row}: expected {expected:?}, got {result:?}");
@@ -3105,6 +3312,16 @@ mod tests {
                 .await
         }
 
+        /// Proxmox says VM ID 100 is still free; creating a VM checks that again.
+        async fn mock_vm_id_free(server: &mut Server) -> Mock {
+            server
+                .mock("GET", "/api2/json/cluster/nextid")
+                .match_query(Matcher::UrlEncoded("vmid".to_string(), "100".to_string()))
+                .with_body(r#"{"data": "100"}"#)
+                .create_async()
+                .await
+        }
+
         async fn mock_default_bridge(server: &mut Server) -> Mock {
             mock_bridges(
                 server,
@@ -3159,6 +3376,7 @@ mod tests {
         #[tokio::test]
         async fn test_bridge_validation_rejects_net0_and_path_injection_before_create() {
             let mut server = Server::new_async().await;
+            mock_vm_id_free(&mut server).await;
             mock_default_bridge(&mut server).await;
             for name in [
                 "",
@@ -3303,6 +3521,7 @@ mod tests {
         async fn test_invalid_vlan_and_changed_capability_never_create_vm() {
             for tag in [0, 4095, u16::MAX] {
                 let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
                 let network = server
                     .mock("GET", "/api2/json/nodes/pve/network")
                     .match_query(Matcher::Any)
@@ -3335,6 +3554,7 @@ mod tests {
                 create.assert_async().await;
             }
             let mut server = Server::new_async().await;
+            mock_vm_id_free(&mut server).await;
             let network = mock_default_bridge(&mut server).await;
             let create = server
                 .mock("POST", "/api2/json/nodes/pve/qemu")
@@ -3366,6 +3586,7 @@ mod tests {
             for tag in [1, 42, 4094] {
                 for allowed in [false, true] {
                     let mut server = Server::new_async().await;
+                    mock_vm_id_free(&mut server).await;
                     let network = mock_bridges(&mut server, serde_json::json!([{"iface":"vmbr0","type":"bridge","bridge_vlan_aware":1}])).await;
                     let permissions = mock_privileges(
                         &mut server,
@@ -3511,6 +3732,7 @@ mod tests {
                 "localnetwork",
             ] {
                 let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
                 let network = mock_bridges(
                     &mut server,
                     serde_json::json!([{"iface":"lan", "type":"vnet"}]),
@@ -4155,7 +4377,9 @@ mod tests {
                     false,
                     Api(r#"(400 Bad Request): {"errors":{"upid":"no such task"}"#),
                 ),
-                ("401", 401, "", 1, false, Api("(401 Unauthorized)")),
+                // The ticket expired while the task runs: only logging in
+                // again gets past it, and the frontend knows it by its code
+                ("ticket expired", 401, "", 1, false, SessionExpired),
                 ("403", 403, "", 1, false, Api("(403 Forbidden)")),
                 ("404", 404, "", 1, false, Api("(404 Not Found)")),
                 (
@@ -4358,6 +4582,7 @@ mod tests {
 
         async fn check_create_vm_with_disk_size(disk_size_gb: u32) {
             let mut server = Server::new_async().await;
+            mock_vm_id_free(&mut server).await;
             let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
             let network = mock_bridges(
                 &mut server,
@@ -4506,6 +4731,7 @@ mod tests {
                 ),
             ] {
                 let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
                 // Creating the VM first rechecks the selected bridge
                 let _network = mock_default_bridge(&mut server).await;
                 let _permissions =
@@ -4550,13 +4776,19 @@ mod tests {
                 )
                 .await;
                 // Every resize failure leaves the VM behind, so each one tells
-                // the user to remove it, without the server's response
+                // the user to remove it, without the server's response. The
+                // image it no longer needs couldn't be removed, so it's named.
                 assert_eq!(
                     action_required(result),
                     message!(
-                        "backend.proxmox.vm_created_resize_failed",
-                        vm_id = 100,
-                        size_gb = 32,
+                        "backend.proxmox.image_left_behind",
+                        reason = message!(
+                            "backend.proxmox.vm_created_resize_failed",
+                            vm_id = 100,
+                            size_gb = 32,
+                        ),
+                        volume = "local:import/haos.qcow2",
+                        node = "pve",
                     )
                 );
                 create_mock.assert_async().await;
@@ -4571,6 +4803,7 @@ mod tests {
         async fn test_disk_resize_requires_successful_import() {
             for body in [r#"{"data":null}"#, r#"{"data":"create-task"}"#] {
                 let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
                 // Creating the VM first rechecks the selected bridge
                 let _network = mock_default_bridge(&mut server).await;
                 let _permissions =
@@ -4654,6 +4887,15 @@ mod tests {
                     Api("Failed to start VM (500 Internal Server Error): Failed to start VM"),
                 ),
                 ("start 401", Start, 401, "", SessionExpired),
+                // Accepted but not confirmed: the VM may well come up, and
+                // waiting for Home Assistant tells
+                (
+                    "start without UPID",
+                    Start,
+                    200,
+                    r#"{"data":null}"#,
+                    Returns("()"),
+                ),
                 (
                     "create 500",
                     Create,
@@ -4686,6 +4928,7 @@ mod tests {
                 ),
             ] {
                 let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
                 if matches!(call, Create) {
                     // Creating the VM first rechecks the selected bridge
                     mock_default_bridge(&mut server).await;
@@ -4913,6 +5156,7 @@ mod tests {
         async fn failed_bridge_recheck_deletes_unused_import_without_creating_vm() {
             for bridge_removed in [true, false] {
                 let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
                 let session = session(server.url());
                 let config = vm_config();
                 let initial_network = mock_default_bridge(&mut server).await;
@@ -4979,10 +5223,100 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn vm_id_taken_during_the_upload_deletes_the_image_without_creating_a_vm() {
+            let mut server = Server::new_async().await;
+            let session = session(server.url());
+            // Someone created VM 100 while the image was being uploaded
+            let vm_id = server
+                .mock("GET", "/api2/json/cluster/nextid")
+                .match_query(Matcher::UrlEncoded("vmid".to_string(), "100".to_string()))
+                .with_status(400)
+                .with_body(r#"{"errors": {"vmid": "VM 100 already exists"}, "data": null}"#)
+                .create_async()
+                .await;
+            let create = server
+                .mock("POST", "/api2/json/nodes/pve/qemu")
+                .expect(0)
+                .create_async()
+                .await;
+            let delete = server
+                .mock(
+                    "DELETE",
+                    "/api2/json/nodes/pve/storage/local-import/content/local-import%3Aimport%2Fhai.qcow2",
+                )
+                .with_body(r#"{"data":"delete-task"}"#)
+                .create_async()
+                .await;
+            let cleanup_task = mock_task(&mut server, "delete-task", TASK_OK).await;
+
+            let result =
+                import_and_cleanup_image(&session, &vm_config(), "hai.qcow2", "local-import").await;
+            assert_eq!(
+                action_required(result),
+                message!("backend.proxmox.vm_id_unavailable", vm_id = 100)
+            );
+            vm_id.assert_async().await;
+            create.assert_async().await;
+            delete.assert_async().await;
+            cleanup_task.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_rejected_create_names_the_image_it_could_not_remove() {
+            // (row, create status, outcome)
+            for (row, status, expected) in [
+                // Proxmox's reason, or its status when it gave none, with
+                // the image to delete
+                (
+                    "rejected",
+                    400,
+                    Action(message!(
+                        "backend.proxmox.image_left_behind",
+                        reason = message!(
+                            "backend.proxmox.vm_create_rejected",
+                            vm_id = 100,
+                            reason = "400 Bad Request",
+                        ),
+                        volume = "local-import:import/hai.qcow2",
+                        node = "pve",
+                    )),
+                ),
+                // Logging in again is offered instead
+                ("session expired", 401, SessionExpired),
+            ] {
+                let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
+                mock_default_bridge(&mut server).await;
+                mock_privileges(&mut server, "/sdn/zones/localnetwork/vmbr0", &["SDN.Use"]).await;
+                server
+                    .mock("POST", "/api2/json/nodes/pve/qemu")
+                    .with_status(status)
+                    .create_async()
+                    .await;
+                let delete = server
+                    .mock("DELETE", Matcher::Any)
+                    .with_status(500)
+                    .create_async()
+                    .await;
+
+                let result = import_and_cleanup_image(
+                    &session(server.url()),
+                    &vm_config(),
+                    "hai.qcow2",
+                    "local-import",
+                )
+                .await;
+                assert_outcome(row, result, &expected);
+                assert!(delete.matched_async().await, "{row}: no cleanup tried");
+            }
+        }
+
+        #[tokio::test]
         async fn import_cleanup_waits_for_completion_and_preserves_install_result() {
             use std::sync::Arc;
             for cleanup_status in [200, 403, 500] {
                 let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
                 let network = mock_default_bridge(&mut server).await;
                 let permissions =
                     mock_privileges(&mut server, "/sdn/zones/localnetwork/vmbr0", &["SDN.Use"])
@@ -5043,24 +5377,64 @@ mod tests {
 
         #[tokio::test]
         async fn failed_import_cleanup_requires_a_known_terminal_outcome() {
-            for (create_status, response, task_status, task_body, deletes) in [
-                (200, r#"{"data":null}"#, 200, "{}", 0),
-                (200, r#"{"data":""}"#, 200, "{}", 0),
-                (200, r#"{"data":"import-task"}"#, 503, "unavailable", 0),
-                // A rejected session started no import, so the image goes
-                (401, "", 200, "{}", 1),
-                (403, "denied", 200, "{}", 1),
-                (500, "unknown", 200, "{}", 0),
-                (408, "timeout", 200, "{}", 0),
+            let volume = "local-import:import/hai-image-unique.qcow2";
+            // Kept, in case Proxmox still imports it, so the user is told
+            // what to delete once it's done
+            let kept = || {
+                Action(message!(
+                    "backend.proxmox.import_image_kept",
+                    vm_id = 100,
+                    volume = volume,
+                    node = "pve",
+                ))
+            };
+            // Removing it failed, so it's named next to what went wrong
+            let left = |reason: crate::Message| {
+                Action(message!(
+                    "backend.proxmox.image_left_behind",
+                    reason = reason,
+                    volume = volume,
+                    node = "pve",
+                ))
+            };
+            let disk_full = r#"{"data":{"status":"stopped","exitstatus":"disk full"}}"#;
+            let import_task = r#"{"data":"import-task"}"#;
+            // (create status, its body, task status, task body, deletes, outcome)
+            for (create_status, response, task_status, task_body, deletes, expected) in [
+                (200, r#"{"data":null}"#, 200, "{}", 0, kept()),
+                (200, r#"{"data":""}"#, 200, "{}", 0, kept()),
+                (200, import_task, 503, "unavailable", 0, kept()),
+                // A rejected session started no import, so the image goes;
+                // logging in again comes first
+                (401, "", 200, "{}", 1, SessionExpired),
+                // Proxmox's reason stays, so installing again isn't a guess
+                (
+                    403,
+                    r#"{"data":null,"message":"Permission check failed (/vms/100, VM.Allocate)"}"#,
+                    200,
+                    "{}",
+                    1,
+                    left(message!(
+                        "backend.proxmox.vm_create_rejected",
+                        vm_id = 100,
+                        reason = "Permission check failed (/vms/100, VM.Allocate)",
+                    )),
+                ),
+                (500, "unknown", 200, "{}", 0, kept()),
+                (408, "timeout", 200, "{}", 0, kept()),
+                // The import failed, and Proxmox said so
                 (
                     200,
-                    r#"{"data":"import-task"}"#,
+                    import_task,
                     200,
-                    r#"{"data":{"status":"stopped","exitstatus":"disk full"}}"#,
+                    disk_full,
                     1,
+                    left(message!("backend.proxmox.vm_creation_failed", vm_id = 100)),
                 ),
             ] {
+                let row = format!("create {create_status}, task {task_status}");
                 let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
                 let network = mock_default_bridge(&mut server).await;
                 let permissions =
                     mock_privileges(&mut server, "/sdn/zones/localnetwork/vmbr0", &["SDN.Use"])
@@ -5090,26 +5464,92 @@ mod tests {
                     "local-import",
                 )
                 .await;
-                if deletes == 0 {
-                    // Kept, in case Proxmox still imports it, so the user
-                    // is told what to delete once it's done
-                    assert_eq!(
-                        action_required(result),
-                        message!(
-                            "backend.proxmox.import_image_kept",
-                            vm_id = 100,
-                            volume = "local-import:import/hai-image-unique.qcow2",
-                            node = "pve",
-                        ),
-                        "create {create_status}, task {task_status}"
-                    );
-                } else {
-                    assert!(result.is_err());
-                }
+                assert_outcome(&row, result, &expected);
                 delete.assert_async().await;
                 network.assert_async().await;
                 permissions.assert_async().await;
             }
+        }
+
+        #[tokio::test]
+        async fn a_failed_check_before_the_create_names_the_image_left_behind() {
+            let volume = "local-import:import/hai-image-unique.qcow2";
+            // (row, VM ID check status, outcome)
+            for (row, nextid_status, expected) in [
+                // Taken during the upload: the guidance stays, with the image
+                (
+                    "VM ID taken",
+                    400,
+                    Action(message!(
+                        "backend.proxmox.image_left_behind",
+                        reason = message!("backend.proxmox.vm_id_unavailable", vm_id = 100),
+                        volume = volume,
+                        node = "pve",
+                    )),
+                ),
+                // Proxmox didn't answer the check: no create was sent, so
+                // it's not "Proxmox didn't create it"
+                (
+                    "VM ID check failed",
+                    503,
+                    Action(message!(
+                        "backend.proxmox.recheck_failed_image_left",
+                        vm_id = 100,
+                        volume = volume,
+                        node = "pve",
+                    )),
+                ),
+            ] {
+                let mut server = Server::new_async().await;
+                server
+                    .mock("GET", "/api2/json/cluster/nextid")
+                    .match_query(Matcher::UrlEncoded("vmid".to_string(), "100".to_string()))
+                    .with_status(nextid_status)
+                    .create_async()
+                    .await;
+                let create = server
+                    .mock("POST", "/api2/json/nodes/pve/qemu")
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let delete = server
+                    .mock("DELETE", Matcher::Any)
+                    .with_status(500)
+                    .create_async()
+                    .await;
+
+                let result = import_and_cleanup_image(
+                    &session(server.url()),
+                    &vm_config(),
+                    "hai-image-unique.qcow2",
+                    "local-import",
+                )
+                .await;
+                assert_outcome(row, result, &expected);
+                assert!(create.matched_async().await, "{row}: create sent");
+                assert!(delete.matched_async().await, "{row}: no cleanup tried");
+            }
+        }
+
+        #[test]
+        fn proxmox_reason_uses_its_words_and_never_a_raw_page() {
+            let bad_request = reqwest::StatusCode::BAD_REQUEST;
+            for (row, body, expected) in [
+                (
+                    "message and parameters",
+                    r#"{"message":"Parameter verification failed.\n","errors":{"scsi0":"storage 'local' does not support content type 'images'\n"}}"#,
+                    "Parameter verification failed; scsi0: storage 'local' does not support content type 'images'",
+                ),
+                ("a page from a proxy", "<html>Bad gateway</html>", "400 Bad Request"),
+                ("nothing", "", "400 Bad Request"),
+            ] {
+                assert_eq!(proxmox_reason(bad_request, body), expected, "{row}");
+            }
+            let long = format!(r#"{{"message":"{}"}}"#, "x".repeat(1000));
+            assert_eq!(
+                proxmox_reason(bad_request, &long).chars().count(),
+                MAX_REASON_CHARS
+            );
         }
 
         #[tokio::test]
@@ -5238,6 +5678,30 @@ mod tests {
             let status = vm_status(&session, "pve", 100).await.unwrap();
             assert_eq!(status.ip_address, None);
             unreadable_mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn test_vm_status_stops_on_what_waiting_cannot_fix() {
+            // (row, agent status, outcome)
+            for (row, status, expected) in [
+                (
+                    "no permission",
+                    403,
+                    Action(message!("backend.proxmox.guest_agent_denied")),
+                ),
+                ("session expired", 401, SessionExpired),
+            ] {
+                let mut server = Server::new_async().await;
+                let _status_mock = mock_vm_run_status(&mut server, "running").await;
+                server
+                    .mock("GET", VM_AGENT_PATH)
+                    .with_status(status)
+                    .create_async()
+                    .await;
+
+                let result = vm_status(&session(server.url()), "pve", 100).await;
+                assert_outcome(row, result, &expected);
+            }
         }
 
         #[tokio::test]
@@ -5370,6 +5834,186 @@ mod tests {
 
             upload_mock.assert_async().await;
             task_mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn test_unconfirmed_upload_names_the_image_left_behind() {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let image = temp_dir.path().join("hai.qcow2");
+            std::fs::write(&image, b"test image content").unwrap();
+            let failed = r#"{"data":{"status":"stopped","exitstatus":"ERROR"}}"#;
+            let left_behind = Action(message!(
+                "backend.proxmox.upload_unconfirmed",
+                volume = "local-import:import/hai.qcow2",
+                node = "pve",
+            ));
+            // (row, task status, task body, outcome)
+            for (row, status, body, expected) in [
+                ("task failed", 200, failed, left_behind.clone()),
+                ("task unreadable", 500, "", left_behind),
+                // Logging in again is offered, with the image to delete
+                (
+                    "session expired",
+                    401,
+                    "",
+                    ExpiredWith(message!(
+                        "backend.proxmox.upload_session_expired",
+                        volume = "local-import:import/hai.qcow2",
+                        node = "pve",
+                    )),
+                ),
+            ] {
+                let mut server = Server::new_async().await;
+                server
+                    .mock("POST", "/api2/json/nodes/pve/storage/local-import/upload")
+                    .with_body(serde_json::json!({ "data": UPID }).to_string())
+                    .create_async()
+                    .await;
+                server
+                    .mock("GET", task_path(UPID).as_str())
+                    .with_status(status)
+                    .with_body(body)
+                    .create_async()
+                    .await;
+
+                let result = upload_image_to_proxmox(
+                    &session(server.url()),
+                    "pve",
+                    &image,
+                    "hai.qcow2",
+                    &crate::NoOpProgress,
+                    "local-import",
+                )
+                .await;
+                assert_outcome(row, result, &expected);
+            }
+        }
+
+        #[tokio::test]
+        async fn test_a_create_task_that_fails_or_never_ends_says_what_to_do() {
+            let failed = r#"{"data":{"status":"stopped","exitstatus":"ERROR"}}"#;
+            // (row, task status, task body, image deleted, outcome)
+            for (row, status, body, deleted, expected) in [
+                // Proxmox reported how it ended, so the image goes, and its
+                // task log says why
+                (
+                    "task failed",
+                    200,
+                    failed,
+                    true,
+                    Action(message!("backend.proxmox.vm_creation_failed", vm_id = 100)),
+                ),
+                // Proxmox may still be importing, so the image stays, named
+                (
+                    "task unreadable",
+                    500,
+                    "",
+                    false,
+                    Action(message!(
+                        "backend.proxmox.import_image_kept",
+                        vm_id = 100,
+                        volume = "local-import:import/hai.qcow2",
+                        node = "pve",
+                    )),
+                ),
+                // The app says the VM may be incomplete, and offers to log in again
+                ("session expired", 401, "", false, SessionExpired),
+            ] {
+                let mut server = Server::new_async().await;
+                mock_vm_id_free(&mut server).await;
+                mock_default_bridge(&mut server).await;
+                mock_privileges(&mut server, "/sdn/zones/localnetwork/vmbr0", &["SDN.Use"]).await;
+                server
+                    .mock("POST", "/api2/json/nodes/pve/qemu")
+                    .with_body(serde_json::json!({ "data": UPID }).to_string())
+                    .create_async()
+                    .await;
+                server
+                    .mock("GET", task_path(UPID).as_str())
+                    .with_status(status)
+                    .with_body(body)
+                    .create_async()
+                    .await;
+                let delete = server
+                    .mock(
+                        "DELETE",
+                        "/api2/json/nodes/pve/storage/local-import/content/local-import%3Aimport%2Fhai.qcow2",
+                    )
+                    .with_body(r#"{"data":"delete-task"}"#)
+                    .expect(usize::from(deleted))
+                    .create_async()
+                    .await;
+                mock_task(&mut server, "delete-task", TASK_OK).await;
+
+                let result = import_and_cleanup_image(
+                    &session(server.url()),
+                    &vm_config(),
+                    "hai.qcow2",
+                    "local-import",
+                )
+                .await;
+                assert_outcome(row, result, &expected);
+                assert!(
+                    delete.matched_async().await,
+                    "{row}: image deleted {deleted}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_a_failed_start_says_to_start_the_vm() {
+            let config = vm_config();
+            assert_eq!(
+                action_required::<()>(Err(start_error(
+                    &config,
+                    Error::ProxmoxApi("Task failed with status: ERROR".into())
+                ))),
+                message!("backend.proxmox.vm_created_start_failed", vm_id = 100)
+            );
+
+            // Reconnecting is offered for these, and resumes the complete VM
+            assert!(matches!(
+                start_error(&config, Error::ProxmoxSessionExpired),
+                Error::ProxmoxSessionExpired
+            ));
+            assert!(matches!(
+                start_error(&config, Error::ProxmoxCertificateChanged),
+                Error::ProxmoxCertificateChanged
+            ));
+        }
+
+        #[tokio::test]
+        async fn test_start_vm_fails_only_when_proxmox_says_so() {
+            let failed = r#"{"data":{"status":"stopped","exitstatus":"ERROR"}}"#;
+            // (row, task status, task body, outcome)
+            for (row, status, body, expected) in [
+                (
+                    "task failed",
+                    200,
+                    failed,
+                    Api("Task failed with status: ERROR"),
+                ),
+                // Not confirmed: the VM may well come up, and waiting for
+                // Home Assistant tells
+                ("task unreadable", 500, "", Returns("()")),
+                ("session expired", 401, "", SessionExpired),
+            ] {
+                let mut server = Server::new_async().await;
+                server
+                    .mock("POST", "/api2/json/nodes/pve/qemu/100/status/start")
+                    .with_body(serde_json::json!({ "data": UPID }).to_string())
+                    .create_async()
+                    .await;
+                server
+                    .mock("GET", task_path(UPID).as_str())
+                    .with_status(status)
+                    .with_body(body)
+                    .create_async()
+                    .await;
+
+                let result = start_vm(&session(server.url()), "pve", 100).await;
+                assert_outcome(row, result, &expected);
+            }
         }
 
         #[tokio::test]

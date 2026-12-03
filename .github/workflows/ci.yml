@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    # [China mirror] China is the default branch here, so its pushes run CI.
     branches: [main, China]
   pull_request:
     branches: [main]
@@ -15,6 +16,13 @@ on:
         type: choice
         required: true
         options: [alpha, beta, stable]
+      # Off only while Windows signing is broken: the release then ships an
+      # unsigned Windows installer instead of failing. See
+      # docs/windows-signing.md.
+      sign-windows:
+        description: Sign the Windows installer
+        type: boolean
+        default: true
   # The daily run on main only audits the dependencies, to catch advisories
   # published against what is already locked while nothing is merged.
   schedule:
@@ -42,7 +50,7 @@ env:
 
 jobs:
   audit-frontend:
-    name: Audit npm dependencies
+    name: Audit frontend dependencies
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -51,36 +59,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      # Reads the lockfile only, so nothing needs installing, and a store
+      # restored from the cache would only cost time. Release runs restore
+      # no cache at all.
+      - name: Setup pnpm and Node
+        uses: $/.github/actions/setup
         with:
-          node-version: "26"
+          cache: false
+          install: false
 
-      # npm audit can't skip an advisory, so this reads its report and fails
-      # on every advisory that isn't accepted below. Only accept one that has
-      # no fixed release yet, and say here why it can't hurt us. Separate the
-      # IDs with spaces.
-      #
-      # GHSA-gcqx-w48m-w2h4 (deepmerge): only the test runner's dev server
-      # uses it, to merge its defaults with our own test config. No fix coming soon as maintainer declined it
-      - name: Audit npm dependencies
-        env:
-          ACCEPTED_ADVISORIES: "GHSA-gcqx-w48m-w2h4"
-        run: |
-          npm audit --package-lock-only --json > "$RUNNER_TEMP/audit.json" || true
-          jq -nr --arg accepted "$ACCEPTED_ADVISORIES" '
-            ($accepted | split(" ")) as $accepted
-            | (try input catch error("npm audit wrote no readable report"))
-            | (.vulnerabilities // error("npm audit gave no report: \(.message // .error.summary // .)"))
-            | [.[].via[] | objects | .id = (.url | ltrimstr("https://github.com/advisories/"))]
-            | unique_by(.id)
-            | (.[] | select(.id | IN($accepted[]) | not) | "::error::\(.title) (\(.url))"),
-              (($accepted - map(.id))[] | "::warning::\(.) is no longer reported, so it can come off ACCEPTED_ADVISORIES")
-          ' "$RUNNER_TEMP/audit.json" > "$RUNNER_TEMP/audit.txt"
-          cat "$RUNNER_TEMP/audit.txt"
-          if grep -q '^::error::' "$RUNNER_TEMP/audit.txt"; then
-            exit 1
-          fi
+      # Only accept an advisory that has no fixed release yet, with an
+      # `--ignore <GHSA ID>` here and a comment on why it can't hurt us
+      - name: Audit frontend dependencies
+        run: pnpm audit
+
+      - name: Check for duplicate dependencies
+        run: pnpm dedupe --check
 
   audit-backend:
     name: Audit Rust dependencies
@@ -109,14 +103,14 @@ jobs:
 
       - name: Install cargo-audit
         if: steps.lock.outputs.audit == 'true'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit@0.22.2
 
       - name: Audit Rust dependencies
+        if: steps.lock.outputs.audit == 'true'
         # proc-macro-error is unmaintained with no fix; it arrives through the
         # gtk3/glib macro stack Tauri needs on Linux.
-        if: steps.lock.outputs.audit == 'true'
         run: cargo audit --ignore RUSTSEC-2024-0370
 
   # Picks the version of a release run from the existing version tags, once,
@@ -197,9 +191,34 @@ jobs:
           persist-credentials: false
 
       - name: Run zizmor
-        uses: zizmorcore/zizmor-action@bd12b495c90993a4301c73398142281a61499af3 # v0.9.0
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           version: latest
+
+  # The Windows signing script and NSIS hook only run for real on main, so
+  # their failure handling is tested here against a mock signer. Nothing is
+  # signed and no installer is run.
+  test-windows-signing:
+    name: Test Windows signing guards
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install NSIS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nsis
+
+      - name: Test the signing script and NSIS hook
+        shell: pwsh
+        run: |
+          ./.github/scripts/windows-signing.tests.ps1
+          ./.github/scripts/windows-signing-nsis.tests.ps1
 
   lint-frontend:
     name: Lint Frontend
@@ -212,41 +231,38 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Setup Node and install
+        uses: $/.github/actions/setup
         with:
-          node-version: "26"
-          cache: ${{ github.event_name != 'workflow_dispatch' && 'npm' || '' }}
-
-      - name: Install dependencies
-        run: npm ci
+          cache: ${{ github.event_name != 'workflow_dispatch' }}
 
       - name: Type-check source and tests
-        run: npm run typecheck
+        run: pnpm run typecheck
 
       - name: Run ESLint
-        run: npm run lint
+        run: pnpm run lint
 
       - name: Check Lit templates
-        run: npm run lint:lit
+        run: pnpm run lint:lit
 
       - name: Check localization catalog and placeholders
         run: |
-          npm run localization:check
-          npm run test:localization
+          pnpm run localization:check
+          pnpm run localization:check:live
+          pnpm run test:localization
 
       - name: Test the release scripts
-        run: npm run test:release
+        run: pnpm run test:release
 
       - name: Check formatting
-        run: npm run format:check
+        run: pnpm run format:check
 
       # The browser mock reports a successful flash without writing anything,
       # so it may only exist in development builds. The unit and E2E tests
       # all run in development mode and can't see this; check the real build.
       - name: Check the production build has no browser mock
         run: |
-          npm run build
+          pnpm run build
           if grep -l -E 'isTauri. ?in window|mock-ticket|hai:mock-failure' dist/assets/*.js; then
             echo "::error::The production bundle contains the browser mock"
             exit 1
@@ -274,7 +290,7 @@ jobs:
 
       - name: Install cargo-shear
         if: runner.os == 'Linux'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-shear
 
@@ -353,17 +369,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Setup Node and install
+        uses: $/.github/actions/setup
         with:
-          node-version: "26"
-          cache: ${{ github.event_name != 'workflow_dispatch' && 'npm' || '' }}
-
-      - name: Install dependencies
-        run: npm ci
+          cache: ${{ github.event_name != 'workflow_dispatch' }}
 
       - name: Run unit tests with coverage
-        run: npm run test:unit -- --coverage
+        run: pnpm run test:unit --coverage
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -389,14 +401,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Setup Node and install
+        uses: $/.github/actions/setup
         with:
-          node-version: "26"
-          cache: ${{ github.event_name != 'workflow_dispatch' && 'npm' || '' }}
-
-      - name: Install dependencies
-        run: npm ci
+          cache: ${{ github.event_name != 'workflow_dispatch' }}
 
       # Playwright downloads browser builds and system packages for the
       # runner's Ubuntu release, so the caches are kept per release.
@@ -433,7 +441,7 @@ jobs:
         run: |
           sudo install -d -o _apt /tmp/apt-archives/partial
           echo 'Dir::Cache::Archives "/tmp/apt-archives";' | sudo tee /etc/apt/apt.conf.d/90-ci-archives > /dev/null
-          npx playwright install --with-deps ${{ matrix.browser }}
+          pnpm exec playwright install --with-deps ${{ matrix.browser }}
           sudo apt-get autoclean
           echo "key=$APT_CACHE_KEY$(printf '%s\n' /tmp/apt-archives/*.deb | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
@@ -445,7 +453,7 @@ jobs:
           key: ${{ steps.apt.outputs.key }}
 
       - name: Run E2E tests
-        run: npm run test:e2e -- --project=${{ matrix.browser }} --shard=${{ matrix.shard }}/3
+        run: pnpm run test:e2e --project=${{ matrix.browser }} --shard=${{ matrix.shard }}/3
 
       # The flow tests save a screenshot of each step they take, under the
       # browser and the flow; merge-flow-screenshots folds those of every
@@ -509,7 +517,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: runner.os == 'Linux'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
 
@@ -567,13 +575,14 @@ jobs:
 
       # This checks only public release metadata, never downloads an image.
       # Run after coverage upload so network/rate-limit failures cannot suppress coverage.
-      - name: Check bundled boards against the stable releases
+      - name: Check bundled boards against the stable full images
         if: runner.os == 'Linux'
         run: cargo test -p hai-core manifest::tests::bundled_boards_have_stable_release_assets -- --ignored --exact
 
-  # The community translates en.json in Lokalise. Runs on main upload it and
-  # hand the build jobs every translation that fits it, so translators only
-  # see reviewed copy and pull request builds are English only. Fails without
+  # The community translates en.json in Lokalise, with the live USB stick's
+  # en.json in the same catalog. Runs on main upload them and hand the build
+  # jobs every translation that fits, so translators only see reviewed copy
+  # and pull request builds are English only. Fails without
   # the LOKALISE_PROJECT_ID variable and LOKALISE_TOKEN secret, so a build of
   # main never ships English only by accident. See docs/spec/ci-cd.md.
   translations:
@@ -598,7 +607,7 @@ jobs:
     env:
       LOKALISE: lokalise/lokalise-cli-2:v3.1.7@sha256:bbba240819aa93cf3926f1c1c88411de2c1c2fb92aad3ef45911453a6d1d9972
       LOKALISE_PROJECT_ID: ${{ vars.LOKALISE_PROJECT_ID }}
-    # Only the two Lokalise steps get the token, and they run before npm
+    # Only the two Lokalise steps get the token, and they run before pnpm
     # installs anything, like the Apple credentials in the build job.
     steps:
       # Only whether the token is set reaches this step, not the token
@@ -621,7 +630,9 @@ jobs:
       # Placeholders and plurals stay ICU as written. A changed English
       # message makes its translations unverified (the project's Auto-toggle
       # Unverified automation), and the download leaves those out until a
-      # translator updates them. Keys en.json dropped are deleted. A run of an
+      # translator updates them. Keys en.json dropped are deleted. The stick's
+      # catalog goes up in the same file: cleanup deletes every key a file
+      # leaves out, so a second file would delete the first one's keys. A run of an
       # older commit, like a re-run once main has moved on, would put back
       # English that main has changed since, and delete keys it has added.
       # The image is pulled first, so the upload follows that check at once.
@@ -639,7 +650,13 @@ jobs:
             echo "::notice::Not uploading en.json: main has moved on to a newer one"
             exit 0
           fi
-          docker run --rm -v "$PWD/src/localization:/catalogs:ro" "$LOKALISE" lokalise2 \
+          # Every live.* key is the stick's, so the two can't overwrite each other
+          jq -e 'keys | all(startswith("live."))' crates/hai-live/locales/en.json > /dev/null
+          jq -e 'keys | any(startswith("live.")) | not' src/localization/en.json > /dev/null
+          mkdir "$RUNNER_TEMP/catalogs"
+          jq -s add src/localization/en.json crates/hai-live/locales/en.json \
+            > "$RUNNER_TEMP/catalogs/en.json"
+          docker run --rm -v "$RUNNER_TEMP/catalogs:/catalogs:ro" "$LOKALISE" lokalise2 \
             --token "$LOKALISE_TOKEN" --project-id "$LOKALISE_PROJECT_ID" \
             file upload --file /catalogs/en.json --lang-iso en \
             --convert-placeholders=false --replace-modified --cleanup-mode \
@@ -661,17 +678,13 @@ jobs:
             --bundle-structure "%LANG_ISO%.json" --filter-data nonfuzzy \
             --export-empty-as skip --replace-breaks=false --unzip-to /out
 
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Setup Node and install
+        uses: $/.github/actions/setup
         with:
-          node-version: "26"
-          cache: ${{ github.event_name != 'workflow_dispatch' && 'npm' || '' }}
+          cache: ${{ github.event_name != 'workflow_dispatch' }}
 
       - name: Import the catalogs
         run: node scripts/import-translations.mjs "$RUNNER_TEMP/lokalise"
-
-      - name: Install dependencies
-        run: npm ci
 
       # Drops a message that doesn't fit the English, like a key a run of an
       # older commit finds in Lokalise, with a warning on the run. A language
@@ -680,17 +693,38 @@ jobs:
       - name: Check the translations
         env:
           LOCALIZATION_PRUNE: "1"
-        run: npm run localization:check
+        run: pnpm run localization:check
 
-      - name: Name the catalogs left after the check
-        run: node scripts/import-translations.mjs --regions
+      # The same for the stick, which also drops a message its console font
+      # can't draw and a language without its name for the language picker
+      - name: Check the live USB stick's translations
+        env:
+          LOCALIZATION_PRUNE: "1"
+        run: pnpm run localization:check:live
 
-      # en.json comes along, so the artifact exists before anything is translated
+      # Whether a screen fits takes hai-live's own layout, so its catalog tests
+      # run on what's left, and a language that fails one is dropped too. It
+      # needs no system libraries, and on main nothing restores a cache for it.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Check the live USB stick's screens
+        run: node scripts/check-live-screens.mjs
+
+      - name: Name the catalogs left after the checks
+        run: |
+          node scripts/import-translations.mjs --regions
+          node scripts/import-translations.mjs --regions crates/hai-live/locales
+
+      # The en.json files come along, so the artifact exists before anything is
+      # translated. It keeps both folders' paths from the repository root.
       - name: Upload translations
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: translations
-          path: src/localization/*.json
+          path: |
+            src/localization/*.json
+            crates/hai-live/locales/*.json
           if-no-files-found: error
 
   build:
@@ -708,13 +742,20 @@ jobs:
     # may deploy to, so pull request builds never see them and stay unsigned.
     # Release runs also sign the updates the installer updates itself with,
     # on every platform, with the update key from the same environment.
-    # [China mirror] Its secrets live in this repository's release environment
-    # only for main; the China branch builds unsigned DMGs.
+    #
+    # The Windows build of main and of releases is signed too, but not here:
+    # it only compiles, and hands the result to the sign-windows job. A
+    # release run with sign-windows off bundles it here, unsigned.
+    #
+    # [China mirror] This branch has no Apple or Azure credentials, so only
+    # main's builds deploy to the environment or sign; everything else here,
+    # including a release from China, bundles unsigned.
     environment: ${{ (github.event_name == 'workflow_dispatch' || (matrix.os == 'macos-latest' && github.ref == 'refs/heads/main')) && 'release' || '' }}
     env:
       BUILD_TARGET: ${{ matrix.target }}
       BUNDLE_DIR: target/${{ matrix.target }}/release/bundle
       SIGN_MACOS: ${{ matrix.os == 'macos-latest' && github.ref == 'refs/heads/main' }}
+      SIGN_WINDOWS: ${{ matrix.os == 'windows-latest' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.sign-windows) }}
       SIGN_UPDATES: ${{ github.event_name == 'workflow_dispatch' }}
       # Bundles hai-live, the program on the live USB stick. Only release
       # builds use it, so other builds don't need hai-live built first.
@@ -738,11 +779,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Setup Node and install
+        uses: $/.github/actions/setup
         with:
-          node-version: "26"
-          cache: ${{ github.event_name != 'workflow_dispatch' && 'npm' || '' }}
+          cache: ${{ github.event_name != 'workflow_dispatch' }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -773,12 +813,19 @@ jobs:
 
       # Signed and release builds are what users install, so they compile
       # everything themselves instead of linking objects another run cached.
-      # The macOS build on main is signed and saves no cache, so a pull
-      # request's macOS build has none to restore either.
+      # The signed macOS and Windows builds on main still save what they
+      # compiled, so pull request builds can restore it: with lookup-only,
+      # rust-cache only checks whether the cache exists instead of restoring
+      # it, and saves a new one at the end of the job when there is none for
+      # the current key. Signing comes after compiling, so the cache holds the
+      # same objects an unsigned build would, and none of the signing secrets.
+      # This relies on how rust-cache implements lookup-only rather than on
+      # anything it documents, so check it still holds when updating it.
       - name: Cache cargo
-        if: runner.os != 'macOS' && github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          lookup-only: ${{ env.SIGN_MACOS == 'true' || env.SIGN_WINDOWS == 'true' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Cached like in lint-backend
@@ -812,15 +859,13 @@ jobs:
           path: /tmp/apt-archives/*.deb
           key: ${{ steps.apt.outputs.key }}
 
-      - name: Install dependencies
-        run: npm ci
-
+      # Into src/localization and crates/hai-live/locales, before hai-live is
+      # built, so the stick gets its translations too
       - name: Download translations
         if: needs.translations.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: translations
-          path: src/localization
 
       # The same static Linux program goes into every platform's app. Not
       # --locked: a release run has just changed the version in Cargo.toml.
@@ -830,11 +875,11 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
 
       # Compiling and bundling are separate steps so that the Apple credentials
-      # below are only ever in the environment of the bundler, never of npm or
+      # below are only ever in the environment of the bundler, never of pnpm or
       # cargo build scripts.
       - name: Build
         shell: bash
-        run: npm run tauri build -- --target "$BUILD_TARGET" --config "$LIVE_USB_CONFIG" --no-bundle
+        run: pnpm tauri build --target "$BUILD_TARGET" --config "$LIVE_USB_CONFIG" --no-bundle
 
       - name: Verify universal macOS binary
         if: runner.os == 'macOS'
@@ -879,8 +924,11 @@ jobs:
       # as hai_desktop. macOS then applies no local network access given to
       # Home Assistant Installer to it, and finds no Home Assistant on the
       # network. Signed ad hoc, the app is io.home-assistant.installer.
+      #
+      # A release run's AppImage also names its version in its .desktop file
+      # (X-AppImage-Version), for AppImage managers like Gear Lever to show.
       - name: Bundle
-        if: env.SIGN_MACOS != 'true'
+        if: env.SIGN_MACOS != 'true' && env.SIGN_WINDOWS != 'true'
         shell: bash
         run: |
           args=(--target "$BUILD_TARGET" --config "$LIVE_USB_CONFIG")
@@ -890,8 +938,14 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then
             args+=(--config '{"bundle":{"macOS":{"signingIdentity":"-"}}}')
           fi
-          npm run tauri bundle -- "${args[@]}"
+          if [[ "$SIGN_UPDATES" == true && "$RUNNER_OS" == Linux ]]; then
+            export LINUXDEPLOY_OUTPUT_VERSION=$RELEASE_VERSION
+          fi
+          pnpm tauri bundle "${args[@]}"
         env:
+          # Not VERSION, which the AppImage plugin also reads, and would write
+          # as an empty version in builds that aren't releases
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
 
@@ -938,7 +992,7 @@ jobs:
           if [[ "$SIGN_UPDATES" == true ]]; then
             args+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
           fi
-          npm run tauri bundle -- "${args[@]}"
+          pnpm tauri bundle "${args[@]}"
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
@@ -1017,45 +1071,161 @@ jobs:
       # of a zip. Fails if any expected bundle format is missing. A release
       # run's updates and signatures go up the same way.
       - name: Upload installers
+        if: env.SIGN_WINDOWS != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const path = require('path')
             const {pathToFileURL} = require('url')
-            // @actions/artifact is ESM-only; import it from the project's locked node_modules
-            const {default: artifact} = await import(pathToFileURL(
-              path.join(process.env.GITHUB_WORKSPACE, 'node_modules', '@actions', 'artifact', 'lib', 'artifact.js')
+            const {default: uploadInstallers} = await import(pathToFileURL(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/upload-installers.mjs`
             ).href)
+            await uploadInstallers({core, glob})
 
-            const formats = {
-              Linux: ['deb/*.deb', 'rpm/*.rpm', 'appimage/*.AppImage'],
-              macOS: ['dmg/*.dmg'],
-              Windows: ['nsis/*.exe'],
-            }[process.env.RUNNER_OS]
-            // The updates and their signatures, which only release runs build
-            const updates = process.env.SIGN_UPDATES !== 'true' ? [] : {
-              Linux: ['deb/*.deb.sig', 'rpm/*.rpm.sig', 'appimage/*.AppImage.sig'],
-              macOS: ['macos/*.app.tar.gz', 'macos/*.app.tar.gz.sig'],
-              Windows: ['nsis/*.exe.sig'],
-            }[process.env.RUNNER_OS]
+      # The Windows build of main and of releases is bundled and signed by the
+      # sign-windows job. The manifests go along so a release run bundles with
+      # the version it wrote into them.
+      - name: Hand the Windows build to the signing job
+        if: env.SIGN_WINDOWS == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-build
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            Cargo.toml
+            Cargo.lock
+            target/${{ matrix.target }}/release/hai-desktop.exe
+            target/x86_64-unknown-linux-musl/release/hai-live
 
-            for (const format of [...formats, ...updates]) {
-              const files = await (await glob.create(`${process.env.BUNDLE_DIR}/${format}`)).glob()
-              if (files.length !== 1) {
-                core.setFailed(`Expected exactly one installer for ${format}, found ${files.length}: ${files.join(', ')}`)
-                return
-              }
-              core.info(`Uploading ${path.basename(files[0])}`)
-              await artifact.uploadArtifact(
-                path.basename(files[0]), files, path.dirname(files[0]), {skipArchive: true}
-              )
-            }
+  # Bundles and signs the Windows build of main and of releases with the Open
+  # Home Foundation's Azure Artifact Signing account (docs/windows-signing.md).
+  # This is the only job that can sign: Azure only accepts OIDC tokens for the
+  # `release` environment of this repository, and only this job both binds to
+  # it and may request a token. It compiles nothing, so no cargo build script,
+  # proc macro or frontend build ever runs where the token can be requested.
+  sign-windows:
+    name: Sign (x86_64-pc-windows-msvc)
+    needs: build
+    # [China mirror] Only main has the Azure credentials; China's Windows
+    # installer stays unsigned.
+    if: ${{ !cancelled() && needs.build.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.sign-windows)) && github.ref == 'refs/heads/main' }}
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      BUILD_TARGET: x86_64-pc-windows-msvc
+      BUNDLE_DIR: target/x86_64-pc-windows-msvc/release/bundle
+      LIVE_USB_CONFIG: crates/hai-desktop/tauri.live-usb.conf.json
+      SIGN_UPDATES: ${{ github.event_name == 'workflow_dispatch' }}
+      SIGN_WINDOWS: true
+      # These name the account, not a credential: only this job's OIDC token
+      # may sign with it.
+      WINDOWS_SIGNING_ENDPOINT: https://swn.codesigning.azure.net/
+      WINDOWS_SIGNING_ACCOUNT: openhomefoundation
+      WINDOWS_SIGNING_PROFILE: ohf-public
+      WINDOWS_SIGNING_PUBLISHER: Open Home Foundation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-  # A release run releases the installers the build job produced in this
-  # same run, once every other job has passed, as a draft that someone
-  # finishes and publishes by hand (an alpha anyone with write access, a beta
-  # or stable release an admin); until then nobody without write access can
-  # see it.
+      # The Tauri CLI, to bundle. pnpm runs no dependency build scripts
+      # (allowBuilds), and without a cache nothing another run wrote is used.
+      - name: Setup Node and install
+        uses: $/.github/actions/setup
+        with:
+          cache: false
+
+      # Tauri reads the workspace with cargo metadata while bundling; nothing
+      # is compiled.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Download the Windows build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-build
+          path: ${{ github.workspace }}
+
+      # Fetches the pinned SignTool and Artifact Signing client, checks their
+      # hashes, and writes the Tauri config that signs with them. Fails when
+      # the release environment lacks the Azure IDs.
+      - name: Prepare Windows signing
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: ./.github/scripts/windows-signing.ps1 -Mode Prepare
+
+      # The Artifact Signing client only accepts this Azure CLI session (see
+      # ExcludeCredentials in the script). It is made from the run's OIDC
+      # token, so there is no client secret to store or rotate.
+      - name: Sign in to Azure
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $token = (Invoke-RestMethod -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" `
+              -Headers @{ Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" }).value
+          Write-Output "::add-mask::$token"
+          az login --service-principal --username $env:AZURE_CLIENT_ID --tenant $env:AZURE_TENANT_ID `
+              --federated-token $token --allow-no-subscriptions --output none
+          if ($LASTEXITCODE -ne 0) { throw 'Azure login failed' }
+
+      # The signing config makes Tauri sign the app before packaging, the
+      # NSIS uninstaller while packaging, and the installer afterwards; each
+      # is verified as it is signed. In a release run, the update is the
+      # signed installer, so the update signature covers it.
+      - name: Bundle (signed)
+        shell: bash
+        run: |
+          args=(--target "$BUILD_TARGET" --config "$LIVE_USB_CONFIG"
+            --config "$RUNNER_TEMP/windows-signing/tauri-signing.json")
+          if [[ "$SIGN_UPDATES" == true ]]; then
+            args+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
+          pnpm tauri bundle "${args[@]}"
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+
+      # Checks the installer users download once more, after bundling.
+      - name: Verify the signature
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath "$env:BUNDLE_DIR/nsis" -Filter '*.exe' -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one NSIS installer, found $($installers.Count)" }
+          ./.github/scripts/windows-signing.ps1 -Mode Verify -File $installers[0].FullName
+
+      - name: Sign out of Azure and remove the signing tools
+        if: always()
+        shell: pwsh
+        run: |
+          az logout --output none 2>$null
+          Remove-Item -LiteralPath "$env:RUNNER_TEMP/windows-signing" -Recurse -Force -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+
+      - name: Upload installers
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {pathToFileURL} = require('url')
+            const {default: uploadInstallers} = await import(pathToFileURL(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/upload-installers.mjs`
+            ).href)
+            await uploadInstallers({core, glob})
+
+  # A release run releases the installers the build and sign-windows jobs
+  # produced in this same run, once every other job has passed, as a draft
+  # that someone finishes and publishes by hand (an alpha anyone with write
+  # access, a beta or stable release an admin); until then nobody without
+  # write access can see it.
   release:
     name: Release
     # Without !cancelled(), a job that failed or was skipped anywhere upstream
@@ -1071,6 +1241,7 @@ jobs:
       - audit-frontend
       - audit-backend
       - zizmor
+      - test-windows-signing
       - lint-frontend
       - lint-backend
       - test-frontend
@@ -1079,6 +1250,7 @@ jobs:
       - test-backend
       - translations
       - build
+      - sign-windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1087,13 +1259,23 @@ jobs:
       artifact-metadata: write
     steps:
       # Every job above has to have passed. None may be skipped: a release
-      # without translations would be English only.
-      # [China mirror] The sync only runs on main, and this branch keeps its
-      # Chinese catalog in the tree, so a skipped sync is expected here.
+      # without translations would be English only. The only exception is
+      # sign-windows, which is skipped when the run was started with
+      # sign-windows off.
       - name: Check every job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
+          # [China mirror] No Azure credentials here, so the Windows
+          # installer is unsigned and its signing job is skipped.
+          SIGN_WINDOWS: ${{ github.ref == 'refs/heads/main' && inputs.sign-windows }}
         run: |
+          if [[ "$SIGN_WINDOWS" != true ]]; then
+            echo "::warning::Windows signing is off: the Windows installer of this release is unsigned"
+            NEEDS=$(jq 'del(.["sign-windows"])' <<< "$NEEDS")
+          fi
+          # [China mirror] The translation sync only runs on main, and this
+          # branch keeps its Chinese catalog in the tree, so a skipped sync
+          # is expected here.
           jq -r 'to_entries[] | select(.value.result != "success" and (.key != "translations" or .value.result != "skipped")) | "::error::Not releasing: \(.key) \(.value.result)"' <<< "$NEEDS"
           jq -e 'to_entries | all(.[]; .value.result == "success" or (.key == "translations" and .value.result == "skipped"))' <<< "$NEEDS" > /dev/null
 
@@ -1175,11 +1357,25 @@ jobs:
           PREVIOUS: ${{ needs.version.outputs.previous }}
           INSTALLERS: ${{ runner.temp }}/installers
           SCREENSHOTS: ${{ runner.temp }}/flow-screenshots-${{ needs.version.outputs.version }}.zip
-          RELEASE_NOTES: >-
-            **Windows:** the installer isn't signed yet, so Microsoft Defender
-            SmartScreen may warn about an unknown publisher when you open it.
-            Choose **More info**, then **Run anyway**.
+          # [China mirror] No Azure credentials here, so the notes say the
+          # Windows installer is unsigned.
+          SIGN_WINDOWS: ${{ github.ref == 'refs/heads/main' && inputs.sign-windows }}
+          SIGNED_NOTES: >-
+            **Windows:** the installer is signed by the Open Home Foundation.
+            Microsoft Defender SmartScreen may still warn about a new release
+            while it builds up reputation. Choose **More info**, check that
+            the publisher is the Open Home Foundation, then choose **Run
+            anyway**.
+          UNSIGNED_NOTES: >-
+            **Windows:** the installer of this release is not signed.
+            Microsoft Defender SmartScreen warns about it and names no
+            publisher. Choose **More info**, then choose **Run anyway**.
         run: |
+          if [[ "$SIGN_WINDOWS" == true ]]; then
+            RELEASE_NOTES=$SIGNED_NOTES
+          else
+            RELEASE_NOTES=$UNSIGNED_NOTES
+          fi
           if gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --silent 2>/dev/null; then
             echo "::error::The tag $VERSION already exists"
             exit 1

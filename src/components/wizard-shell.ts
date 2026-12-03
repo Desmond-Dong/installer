@@ -8,6 +8,7 @@ import {
 } from "../state/wizard-state.js";
 import { WizardStateController } from "../state/wizard-state-controller.js";
 import "@home-assistant/webawesome/dist/components/button/button.js";
+import "./accessibility-menu.js";
 import "./step-indicator.js";
 import { pageHeaderStyles } from "../utils/page-header.js";
 import { lowWindow, narrowWindow } from "../utils/breakpoints.js";
@@ -28,6 +29,23 @@ function findHeading(root: ParentNode): HTMLElement | null {
   return null;
 }
 
+/**
+ * Whether `event` is the second click of a double-click. The first click
+ * already moved to another step, so the second lands on that step's button
+ * in the same place: Close where Skip was, or Next on a step the user
+ * never saw.
+ */
+function isDoubleClick(event: MouseEvent): boolean {
+  return event.detail > 1;
+}
+
+/**
+ * How long Next takes no clicks after the step went on by itself. Next turns
+ * into the next step's button in the same place, so a click meant for what
+ * it was would do what it is now: Close where Skip was.
+ */
+export const NEXT_HOLD_MS = 500;
+
 @customElement("wizard-shell")
 export class WizardShell extends LitElement {
   static styles = [
@@ -41,7 +59,6 @@ export class WizardShell extends LitElement {
       }
 
       .header {
-        justify-content: space-between;
         border-bottom: 1px solid var(--ha-border-color);
       }
 
@@ -59,7 +76,10 @@ export class WizardShell extends LitElement {
         min-width: 0;
       }
 
+      /* As wide as Back, so the steps stay centered */
       .header-right {
+        display: flex;
+        justify-content: flex-end;
         min-width: 80px;
       }
 
@@ -135,6 +155,9 @@ export class WizardShell extends LitElement {
   private _scrolls = false;
 
   private _resizeObserver = new ResizeObserver(() => this._checkScrolling());
+
+  /** Until when Next takes no clicks, after the step went on by itself */
+  private _nextHeldUntil = 0;
 
   @query(".content")
   private _content?: HTMLElement;
@@ -253,14 +276,21 @@ export class WizardShell extends LitElement {
           ></step-indicator>
         </div>
 
-        <div class="header-right"></div>
+        <div class="header-right">
+          <accessibility-menu></accessibility-menu>
+        </div>
       </header>
 
       <main class="content" tabindex=${this._scrolls ? "0" : nothing}>
-        ${this.flowTitle
-          ? html`<h1 class="sr-only">${this.flowTitle}</h1>`
-          : nothing}
-        <slot @slotchange=${this._observeContent}></slot>
+        ${
+          this.flowTitle
+            ? html`<h1 class="sr-only">${this.flowTitle}</h1>`
+            : nothing
+        }
+        <slot
+          @slotchange=${this._observeContent}
+          @wizard-hold-next=${this._holdNext}
+        ></slot>
       </main>
 
       <footer class="footer ${this.hideFooter ? "idle" : ""}">
@@ -274,26 +304,30 @@ export class WizardShell extends LitElement {
           <span class="sr-only" aria-live="polite"
             >${this.nextBusy ? this.nextLabel : ""}</span
           >
-          ${!this.hideNext
-            ? html`
-                <wa-button
-                  pill
-                  variant="brand"
-                  appearance="accent"
-                  @click=${this._onNext}
-                  ?disabled=${this.nextDisabled}
-                  ?loading=${this.nextBusy}
-                >
-                  ${this.nextLabel}
-                </wa-button>
-              `
-            : ""}
+          ${
+            !this.hideNext
+              ? html`
+                  <wa-button
+                    pill
+                    variant="brand"
+                    appearance="accent"
+                    @click=${this._onNext}
+                    ?disabled=${this.nextDisabled}
+                    ?loading=${this.nextBusy}
+                  >
+                    ${this.nextLabel}
+                  </wa-button>
+                `
+              : ""
+          }
         </div>
       </footer>
     `;
   }
 
-  private _onBack() {
+  private _onBack(event: MouseEvent) {
+    if (isDoubleClick(event)) return;
+
     // On the first step, Back leaves the flow for the screen it was picked on
     if (this.isFirstStep) {
       fireEvent(this, "wizard-exit");
@@ -303,7 +337,14 @@ export class WizardShell extends LitElement {
     fireEvent(this, "wizard-back");
   }
 
-  private _onNext() {
+  private _holdNext() {
+    this._nextHeldUntil = performance.now() + NEXT_HOLD_MS;
+  }
+
+  private _onNext(event: MouseEvent) {
+    if (isDoubleClick(event)) return;
+    if (performance.now() < this._nextHeldUntil) return;
+
     fireEvent(this, "wizard-next");
   }
 
@@ -324,5 +365,7 @@ declare global {
     /** Next, or a step's view moving on the way Next does */
     "wizard-next": undefined;
     "wizard-cancel": undefined;
+    /** The step is about to go on by itself; see `goOnByItself` */
+    "wizard-hold-next": undefined;
   }
 }
