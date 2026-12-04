@@ -116,11 +116,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
-          ZIP: ${{ steps.package.outputs.zip }}
+        # The zip's name comes from the package step's GITHUB_ENV as `zip`.
+        # An uppercase `ZIP` here would collide with it on Windows, where
+        # environment variables are case-insensitive, and bash, which is
+        # case-sensitive, would see neither name reliably.
         run: |
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$draft" == true ]]; then
-              gh release upload "$TAG" "$ZIP" --clobber
+              gh release upload "$TAG" "$zip" --clobber
             else
               echo "::notice::The release $TAG is published; the zip stays on this run's artifacts"
             fi
