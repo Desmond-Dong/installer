@@ -1,0 +1,126 @@
+name: Portable Windows build
+
+# Builds the portable Windows app: the raw hai-desktop.exe the NSIS
+# installer would wrap, zipped with the two resource files it reads from
+# its own directory. On demand only, on any commit. With a tag it stamps
+# that version into the app, names the zip after it, and attaches the zip
+# to that tag's draft release; without one it builds version 0.0.0 and
+# only uploads the zip as the run's artifact.
+#
+# The zip needs no WebView2 setup beyond what Windows already has, and it
+# is not signed, like the installers of this branch. Its updater, when
+# run, installs the NSIS build from latest.json over it, turning the
+# portable copy into an installed one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag (e.g. 1.0.0-beta.3) to stamp into the app, name the zip after, and attach to that tag's draft release
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  portable:
+    name: Portable (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    permissions:
+      contents: write # to attach the zip to the draft release
+    env:
+      BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node and install
+        uses: ./.github/actions/setup
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-pc-windows-msvc,x86_64-unknown-linux-musl
+
+      # The same step ci.yml's build job runs for releases. Tauri names the
+      # app version after the workspace Cargo.toml, which stays at 0.0.0
+      # between releases.
+      - name: Set the release version
+        if: inputs.tag != ''
+        shell: bash
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          sed -i.orig "s/^version = \"[^\"]*\"/version = \"$VERSION\"/" Cargo.toml
+          rm Cargo.toml.orig
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -j '.packages[] | select(.name == "hai-desktop") | .version')
+          if [[ "$version" != "$VERSION" ]]; then
+            echo "::error::Cargo.toml has the version $version instead of $VERSION"
+            exit 1
+          fi
+
+      # [China mirror] ci.yml saves its cache only on main, which never runs
+      # here; on this fork the default branch is China, where the pushes of
+      # both workflows run, so this job keeps its own warm cache.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/China' }}
+
+      # The same static Linux program goes into every platform's app. Not
+      # --locked: a tagged run has just changed the version in Cargo.toml.
+      - name: Build hai-live
+        run: cargo build --release -p hai-live --target x86_64-unknown-linux-musl
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+
+      # Compiling and bundling are separate, and this run only compiles:
+      # the raw exe is the portable app, and no bundle means no signing
+      # key is ever needed here.
+      - name: Build
+        shell: bash
+        run: pnpm tauri build --target "$BUILD_TARGET" --config crates/hai-desktop/tauri.live-usb.conf.json --no-bundle
+
+      # The exe reads the two resources it bundles from its own directory,
+      # so they travel inside the zip next to it.
+      - name: Package the portable zip
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          $version = if ($env:TAG) { $env:TAG } else { git rev-parse --short HEAD }
+          $staging = Join-Path $env:RUNNER_TEMP "portable"
+          New-Item -ItemType Directory -Force $staging | Out-Null
+          Copy-Item "target/$env:BUILD_TARGET/release/hai-desktop.exe" (Join-Path $staging "Home Assistant Installer.exe")
+          Copy-Item "target/x86_64-unknown-linux-musl/release/hai-live" (Join-Path $staging "hai-live")
+          Copy-Item "crates/hai-live/fonts/OFL.txt" (Join-Path $staging "terminus-font-OFL.txt")
+          $zip = "Home.Assistant.Installer_${version}_x64_portable.zip"
+          Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $zip -Force
+          "zip=$zip" >> $env:GITHUB_ENV
+
+      - name: Upload the zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.zip }}
+          path: ${{ env.zip }}
+          if-no-files-found: error
+
+      - name: Attach the zip to the draft release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ZIP: ${{ env.zip }}
+        run: |
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" == true ]]; then
+              gh release upload "$TAG" "$ZIP" --clobber
+            else
+              echo "::notice::The release $TAG is published; the zip stays on this run's artifacts"
+            fi
+          else
+            echo "::notice::There is no release $TAG; the zip stays on this run's artifacts"
+          fi
