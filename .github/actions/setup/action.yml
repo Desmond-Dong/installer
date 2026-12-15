@@ -34,7 +34,9 @@ runs:
         version: 2026.12.6
         install_args: ${{ inputs.node == 'true' && 'node pnpm' || '' }} ${{ inputs.rust == 'true' && 'rust' || '' }}
         cache: ${{ inputs.cache == 'true' && github.event_name != 'workflow_dispatch' }}
-        cache_save: ${{ github.ref == 'refs/heads/main' }}
+        # [China mirror] The default branch here is China, and this fork
+        # never runs on main, so the tools cache saves from China's runs.
+        cache_save: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/China' }}
 
     - name: Add Rust components and targets
       if: inputs.rust == 'true' && (inputs.rust-components != '' || inputs.rust-targets != '')

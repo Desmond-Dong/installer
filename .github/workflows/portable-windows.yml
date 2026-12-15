@@ -35,13 +35,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node and install
+      - name: Setup Node, Rust and install
         uses: ./.github/actions/setup
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: x86_64-pc-windows-msvc,x86_64-unknown-linux-musl
+          rust: true
+          rust-targets: x86_64-pc-windows-msvc,x86_64-unknown-linux-musl
 
       # The same step ci.yml's build job runs for releases. Tauri names the
       # app version after the workspace Cargo.toml, which stays at 0.0.0
