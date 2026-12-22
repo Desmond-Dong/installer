@@ -53,10 +53,6 @@ pub enum Error {
     #[error("{0}")]
     ProxmoxActionRequired(crate::Message),
 
-    /// GitHub's API limit was reached; installer-authored guidance with the wait time.
-    #[error("{0}")]
-    RateLimited(crate::Message),
-
     /// A service the installer needs, like the version service or GitHub,
     /// couldn't be reached or didn't answer usefully. Installer-authored
     /// guidance that names it, without request URLs or response bodies.
@@ -118,11 +114,6 @@ pub enum Error {
 
     #[error("Download failed: {0}")]
     DownloadFailed(String),
-
-    /// GitHub described another release than the one asked for. Names the
-    /// tag or asset for the log; the user sees generic text.
-    #[error("GitHub returned unexpected release information: {0}")]
-    UnexpectedRelease(String),
 
     /// The image server answered the download with this HTTP status. The URL
     /// names the version, board and file for the log; the user sees the status.
@@ -207,7 +198,6 @@ impl Error {
             | Self::ProxmoxTwoFactor(message)
             | Self::ProxmoxActionRequired(message)
             | Self::ProxmoxSessionExpiredWithGuidance(message)
-            | Self::RateLimited(message)
             | Self::ServiceUnavailable(message)
             | Self::Utm(message)
             | Self::UtmOperationUncertain(message)

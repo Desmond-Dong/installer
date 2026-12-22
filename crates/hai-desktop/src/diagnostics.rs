@@ -540,7 +540,6 @@ pub enum ErrorCategory {
     UnsupportedPlatform,
     Json,
     InvalidConfig,
-    RateLimited,
     DriveTooSmall,
     DriveIo,
     DriveVerificationFailed,
@@ -972,11 +971,6 @@ mod tests {
             describe(&offline),
             "Node \"<name>\" is offline. Choose an online node or start it in Proxmox."
         );
-        let limited = hai_core::Error::RateLimited(hai_core::message!(
-            "backend.download.github_rate_limited",
-            minutes = 5,
-        ));
-        assert!(describe(&limited).contains("5 minutes"));
         let denied = hai_core::Error::ProxmoxActionRequired(hai_core::message!(
             "backend.proxmox.missing_privileges",
             privileges = "SDN.Use",

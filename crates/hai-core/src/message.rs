@@ -249,11 +249,6 @@ mod tests {
             message.to_string(),
             "Not enough free space on \"local-lvm\" for the 32 GB disk (12 GB free)."
         );
-        for (minutes, wait) in [(1, "1 minute,"), (5, "5 minutes,")] {
-            let message =
-                crate::message!("backend.download.github_rate_limited", minutes = minutes);
-            assert!(message.to_string().contains(wait), "{message}");
-        }
     }
 
     #[test]

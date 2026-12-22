@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::types::{
-    DeviceManifest, FlashProgress, FlashStage, GitHubRelease, HaosImage, HaosRelease, ImageFormat,
+    DeviceManifest, FlashProgress, FlashStage, HaosImage, HaosRelease, ImageFormat,
     StableVersionInfo,
 };
 use crate::{Backend, ProgressCallback, ReleaseSource};
@@ -15,11 +15,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
-// [China mirror] This branch's releases carry each asset's SHA-256 in the
-// release metadata, so the signed checksum file is only read by tests.
+// [China mirror] This branch's releases are synthesized from the mirror and
+// carry no signed checksum file; the module below still verifies the official
+// releases' `SHA256SUMS` for the bundled-boards test.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod sha256sums;
 
@@ -238,16 +239,12 @@ const VERSION_URL: &str = "https://version.hasscn.top/stable.json";
 
 /// [China mirror] The mirror serves every release asset as
 /// `{version}/{asset_name}`, mirroring the names of the official release.
+/// It publishes no metadata, so a release is synthesized: the version comes
+/// from stable.json, the image lives at the mirror's deterministic
+/// `{version}/haos_{board}-{version}.img.xz` path, and its size comes from
+/// the mirror itself. With no metadata vouching for the bytes, installation
+/// relies on HTTPS and the XZ integrity checks instead of a verified digest.
 const OTA_MIRROR: &str = "https://ota.hasscn.top";
-
-/// [China mirror] This branch's Home Assistant OS builds, whose releases list
-/// the images to install and each one's SHA-256.
-const HAOS_RELEASES_API: &str = "https://api.github.com/repos/ha-china/HAOS-CN/releases";
-
-/// [China mirror] Where the release metadata says its assets live, for the
-/// check below; the download itself goes to the mirror, see
-/// [`parse_github_release`].
-pub(crate) const HAOS_DOWNLOADS: &str = "https://github.com/ha-china/HAOS-CN/releases/download";
 
 /// User agent for API requests
 const USER_AGENT: &str = concat!("HomeAssistantInstaller/", env!("CARGO_PKG_VERSION"));
@@ -296,10 +293,6 @@ fn version_service_invalid() -> crate::Message {
 
 fn github_unreachable() -> crate::Message {
     crate::message!("backend.download.github_unreachable")
-}
-
-fn github_invalid() -> crate::Message {
-    crate::message!("backend.download.github_invalid_response")
 }
 
 static RELEASE_CACHE: LazyLock<Mutex<HashMap<String, HaosRelease>>> =
@@ -413,187 +406,103 @@ fn version_for_board(version_info: &StableVersionInfo, board: &str) -> Result<St
     })
 }
 
-/// Fetch a specific HAOS release by version (internal version with custom base URL)
-async fn fetch_release_from_api(api_base_url: &str, version: &str) -> Result<HaosRelease> {
-    // stable.json and the frontend supply the version; anything but a plain
-    // version number could steer the URL to another repository.
-    if parse_version(version).is_none() {
-        return Err(Error::ServiceUnavailable(version_service_invalid()));
-    }
+/// Before any request is made, so neither a download nor a service is to blame.
+fn mirror_unreachable() -> crate::Message {
+    crate::message!("backend.download.mirror_unreachable")
+}
+
+fn mirror_invalid() -> crate::Message {
+    crate::message!("backend.download.mirror_invalid_response")
+}
+
+/// The size of a mirror asset, from the HEAD response's Content-Length. No
+/// request body is read; the download itself asks for the bytes. `format` is
+/// the asset's format part, like `img` or `qcow2`.
+async fn mirror_image_size(mirror: &str, version: &str, board: &str, format: &str) -> Result<u64> {
     let client = shared_client()?;
     let response = client
-        .get(format!("{}/tags/{}", api_base_url, version))
+        .head(format!(
+            "{mirror}/{version}/haos_{board}-{version}.{format}.xz"
+        ))
         .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/vnd.github.v3+json")
         .timeout(METADATA_TIMEOUT)
         .send()
         .await
-        .map_err(|error| metadata_request_error(error, github_unreachable))?;
+        .map_err(|error| metadata_request_error(error, mirror_unreachable))?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        if status == reqwest::StatusCode::FORBIDDEN
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        {
-            let headers = response.headers().clone();
-            let message = response.json::<serde_json::Value>().await.ok();
-            let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || headers
-                    .get("x-ratelimit-remaining")
-                    .is_some_and(|v| v == "0")
-                || headers.contains_key("retry-after")
-                || message
-                    .as_ref()
-                    .and_then(|v| v["message"].as_str())
-                    .is_some_and(|v| v.to_ascii_lowercase().contains("rate limit"));
-            if rate_limited {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let seconds = rate_limit_wait(&headers, now);
-                let minutes = seconds.div_ceil(60).max(1);
-                return Err(Error::RateLimited(crate::message!(
-                    "backend.download.github_rate_limited",
-                    minutes = minutes,
-                )));
-            }
-            return Err(Error::ServiceUnavailable(crate::message!(
-                "backend.download.github_refused",
-                version = version,
-                status = status.as_u16(),
-            )));
-        }
+    let status = response.status();
+    if !status.is_success() {
         return Err(Error::ServiceUnavailable(crate::message!(
-            "backend.download.github_release_unavailable",
+            "backend.download.mirror_release_unavailable",
             version = version,
-            status = response.status().as_u16(),
+            status = status.as_u16(),
         )));
     }
 
-    let release: GitHubRelease =
-        metadata_json(response, github_unreachable, github_invalid).await?;
-    parse_github_release(release, version)
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| Error::ServiceUnavailable(mirror_invalid()))
 }
 
-fn rate_limit_wait(headers: &reqwest::header::HeaderMap, now: u64) -> u64 {
-    let number = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
-    let retry_after = number("retry-after").unwrap_or(0);
-    let reset = if headers
-        .get("x-ratelimit-remaining")
-        .is_some_and(|v| v == "0")
-    {
-        number("x-ratelimit-reset").unwrap_or(0).saturating_sub(now)
-    } else {
-        0
-    };
-    retry_after.max(reset).max(60)
-}
-
-/// The release with each image's digest from its verified `SHA256SUMS`,
-/// whose files are at `<downloads_url>/<version>/<file>`.
-async fn fetch_cached_release(
+/// The release for `board`, as the mirror serves it for `version`: one
+/// synthesized image per format the mirror answers for. A missing `.qcow2.xz`
+/// only means the format isn't offered; a missing `.img.xz` fails the release.
+async fn fetch_board_release(
     cache: &Mutex<HashMap<String, HaosRelease>>,
-    api_base_url: &str,
-    // [China mirror] Unused here: these releases carry each asset's SHA-256 in
-    // the metadata itself, so no signed checksum file is fetched.
-    _downloads_url: &str,
+    mirror: &str,
+    board: &str,
     version: &str,
 ) -> Result<HaosRelease> {
-    // Serialize misses so concurrent installations do not spend multiple API requests.
+    // stable.json and the frontend supply the version and the board; anything
+    // but a plain version number and a plain board name could steer the URL
+    // to another path on the mirror.
+    if parse_version(version).is_none() {
+        return Err(Error::ServiceUnavailable(version_service_invalid()));
+    }
+    if !valid_board(board) {
+        return Err(Error::InvalidConfig(format!("Invalid board name: {board}")));
+    }
+
+    // Serialize misses so concurrent installations do not spend multiple requests.
     let mut cache = cache.lock().await;
-    if let Some(release) = cache.get(version) {
+    let key = format!("{board}@{version}");
+    if let Some(release) = cache.get(&key) {
         return Ok(release.clone());
     }
-    let release = fetch_release_from_api(api_base_url, version).await?;
-    cache.insert(version.to_string(), release.clone());
-    Ok(release)
-}
 
-/// Fetch a specific HAOS release by version
-async fn fetch_release(version: &str) -> Result<HaosRelease> {
-    fetch_cached_release(&RELEASE_CACHE, HAOS_RELEASES_API, HAOS_DOWNLOADS, version).await
-}
-
-/// Parse a GitHub release into our HaosRelease format
-///
-/// Every image must download from the requested release under
-/// `HAOS_DOWNLOADS`; anything else fails the whole release.
-fn parse_github_release(release: GitHubRelease, version: &str) -> Result<HaosRelease> {
-    if release.tag_name != version {
-        return Err(Error::UnexpectedRelease(format!(
-            "release {} instead of {version}",
-            release.tag_name
-        )));
-    }
-    let mut images = Vec::new();
-
-    for asset in release.assets {
-        // Process .img.xz and .qcow2.xz files
-        let (suffix, format) = if asset.name.ends_with(".img.xz") {
-            (".img.xz", ImageFormat::Raw)
-        } else if asset.name.ends_with(".qcow2.xz") {
-            (".qcow2.xz", ImageFormat::Qcow2)
-        } else {
-            continue;
-        };
-
-        // Parse board name from filename: haos_{board}-{version}.img.xz
-        let board = match parse_board_from_filename_with_suffix(&asset.name, version, suffix) {
-            Ok(b) if valid_board(&b) => b,
-            _ => continue,
-        };
-
-        // Exact match: a prefix check could be escaped with dot segments.
-        let expected_url = format!("{HAOS_DOWNLOADS}/{version}/{}", asset.name);
-        if asset.browser_download_url != expected_url {
-            return Err(Error::UnexpectedRelease(format!(
-                "download location for {}",
-                asset.name
-            )));
-        }
-
-        images.push(HaosImage {
-            board,
-            format,
-            // [China mirror] The file itself comes from the mirror, which
-            // serves the release under the names it lists, while the SHA-256
-            // is the one the release publishes for it.
-            download_url: format!("{OTA_MIRROR}/{version}/{}", asset.name),
-            size: asset.size,
-            digest: asset.digest.clone(),
-        });
+    let image_url = |format: &str| format!("{mirror}/{version}/haos_{board}-{version}.{format}.xz");
+    // The raw image is the one to install; without it the release is unusable.
+    let mut images = vec![HaosImage {
+        board: board.to_string(),
+        format: ImageFormat::Raw,
+        download_url: image_url("img"),
+        size: mirror_image_size(mirror, version, board, "img").await?,
+        digest: None,
+    }];
+    // The qcow2 image feeds virtual machines; a board the mirror lists no
+    // qcow2 asset for simply offers none.
+    match mirror_image_size(mirror, version, board, "qcow2").await {
+        Ok(size) => images.push(HaosImage {
+            board: board.to_string(),
+            format: ImageFormat::Qcow2,
+            download_url: image_url("qcow2"),
+            size,
+            digest: None,
+        }),
+        Err(Error::ServiceUnavailable(message))
+            if message.key == "backend.download.mirror_release_unavailable" => {}
+        Err(error) => return Err(error),
     }
 
-    Ok(HaosRelease {
+    let release = HaosRelease {
         version: version.to_string(),
         images,
-    })
-}
-
-/// Parse board name from HAOS image filename with a specific suffix
-fn parse_board_from_filename_with_suffix(
-    filename: &str,
-    version: &str,
-    file_suffix: &str,
-) -> Result<String> {
-    // Format: haos_{board}-{version}{file_suffix}
-    let prefix = "haos_";
-    let suffix = format!("-{}{}", version, file_suffix);
-
-    if !filename.starts_with(prefix) || !filename.ends_with(&suffix) {
-        return Err(Error::InvalidConfig(format!(
-            "Invalid filename format: {}",
-            filename
-        )));
-    }
-
-    let board = filename
-        .strip_prefix(prefix)
-        .and_then(|s| s.strip_suffix(&suffix))
-        .ok_or_else(|| Error::InvalidConfig(format!("Cannot parse board from: {}", filename)))?;
-
-    Ok(board.to_string())
+    };
+    cache.insert(key, release.clone());
+    Ok(release)
 }
 
 /// Require the image's verified SHA-256 digest. Missing/unknown digests must
@@ -1039,7 +948,7 @@ impl ReleaseSource for Backend {
 
     async fn get_latest_haos_release_for_board(&self, board: &str) -> Result<HaosRelease> {
         let version = get_latest_haos_version_for_board(board).await?;
-        fetch_release(&version).await
+        fetch_board_release(&RELEASE_CACHE, OTA_MIRROR, board, &version).await
     }
 
     async fn download_image<P: ProgressCallback>(
@@ -1845,53 +1754,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_digests_come_from_the_release_metadata_and_control_download() {
-        let data = b"what GitHub's metadata vouches for";
+    async fn the_release_is_synthesized_from_the_mirror_and_carries_no_digest() {
+        let data = b"mirror bytes";
         let mut server = mockito::Server::new_async().await;
-        let image = image_for_data(
-            &format!("{HAOS_DOWNLOADS}/18.5/haos_rpi5-64-18.5.img.xz"),
-            data,
-        );
-        let digest = image.digest.clone().unwrap();
-        let unlisted = format!("{HAOS_DOWNLOADS}/18.5/haos_tinker-18.5.img.xz");
-        server.mock("GET", "/tags/18.5").with_header("content-type", "application/json").with_body(serde_json::json!({
-            "tag_name": "18.5", "assets": [
-                { "name": "haos_rpi5-64-18.5.img.xz", "size": data.len(), "browser_download_url": image.download_url, "digest": digest },
-                // An asset the release lists no digest for keeps none
-                { "name": "haos_tinker-18.5.img.xz", "size": data.len(), "browser_download_url": unlisted },
-            ]
-        }).to_string()).create_async().await;
+        let url = server.url();
         server
-            .mock("GET", "/image.xz")
+            .mock("HEAD", "/18.5/haos_rpi5-64-18.5.img.xz")
+            .match_header("User-Agent", USER_AGENT)
+            .with_header("content-length", &data.len().to_string())
+            .create_async()
+            .await;
+        // A board the mirror lists no qcow2 asset for simply offers none.
+        server
+            .mock("HEAD", "/18.5/haos_rpi5-64-18.5.qcow2.xz")
+            .with_status(404)
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/18.5/haos_rpi5-64-18.5.img.xz")
             .with_body(data)
             .create_async()
             .await;
-        let url = server.url();
 
-        let release = fetch_cached_release(&Mutex::new(HashMap::new()), &url, &url, "18.5")
+        let release = fetch_board_release(&Mutex::new(HashMap::new()), &url, "rpi5-64", "18.5")
             .await
             .unwrap();
-
-        let tinker = release.require_image("tinker", ImageFormat::Raw).unwrap();
-        assert_eq!(tinker.digest, None);
-        let mut selected = release
+        assert_eq!(release.version, "18.5");
+        let selected = release
             .require_image("rpi5-64", ImageFormat::Raw)
             .unwrap()
             .clone();
-        assert_eq!(selected.digest.as_deref(), Some(digest.as_str()));
-        // [China mirror] The release's names come with the mirror's location
+        // The size is the mirror's, under the mirror's deterministic path.
+        assert_eq!(selected.size, data.len() as u64);
         assert_eq!(
             selected.download_url,
             format!("{OTA_MIRROR}/18.5/haos_rpi5-64-18.5.img.xz")
         );
-        // A digest that disagrees with the file stops the download
-        selected.digest = Some(format!("sha256:{}", "00".repeat(32)));
-        selected.download_url = format!("{url}/image.xz");
+        // [China mirror] No metadata vouches for the bytes: the image carries
+        // no digest, and installation relies on HTTPS and the XZ integrity
+        // checks.
+        assert_eq!(selected.digest, None);
+        assert!(release
+            .require_image("rpi5-64", ImageFormat::Qcow2)
+            .is_err());
+
+        // The synthesized URL is the mirror's; point it at the mock to
+        // exercise the download itself.
+        let mut download = selected;
+        download.download_url = format!("{url}/18.5/haos_rpi5-64-18.5.img.xz");
         let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("image.xz");
-        let result = download_image(&selected, &destination, &crate::NoOpProgress).await;
-        assert!(matches!(result, Err(Error::ChecksumMismatch { .. })));
-        assert!(!destination.exists());
+        let destination = directory.path().join("image.img.xz");
+        download_image(&download, &destination, &crate::NoOpProgress)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), data);
     }
 
     fn stable_with(boards: &[(&str, &str)]) -> StableVersionInfo {
@@ -1922,8 +1838,6 @@ mod tests {
             other => panic!("Expected ReleaseUnusable, got {other:?}"),
         }
     }
-
-    use crate::types::GitHubAsset;
 
     #[tokio::test]
     async fn connection_check_reports_service_and_invalid_responses() {
@@ -1994,30 +1908,33 @@ mod tests {
     #[tokio::test]
     async fn metadata_timeouts_do_not_leak_request_details() {
         let mut checks = Vec::new();
-        for github in [false, true] {
-            for send_headers in [false, true] {
-                checks.push(tokio::spawn(async move {
-                    let (url, server) = stalled_metadata_server(send_headers).await;
-                    let error = if github {
-                        fetch_release_from_api(&url, "18.3").await.unwrap_err()
-                    } else {
-                        get_stable_version_from_url(&url).await.unwrap_err()
-                    };
-                    server.abort();
-                    let _ = server.await;
-                    let expected = if github {
-                        "backend.download.github_unreachable"
-                    } else {
-                        "backend.download.version_service_unreachable"
-                    };
-                    assert!(
-                        matches!(&error, Error::ServiceUnavailable(message) if message.key == expected)
-                    );
-                    assert!(!error.to_string().contains("secret"));
-                    assert!(!error.to_string().contains("127.0.0.1"));
-                }));
-            }
+        // The version service reads a body, so both a silent server and one
+        // that stalls mid-body time out. The mirror only answers a HEAD, and
+        // HEADs have no body, so only the silent server applies there.
+        for send_headers in [false, true] {
+            checks.push(tokio::spawn(async move {
+                let (url, server) = stalled_metadata_server(send_headers).await;
+                let error = get_stable_version_from_url(&url).await.unwrap_err();
+                server.abort();
+                let _ = server.await;
+                assert!(matches!(&error, Error::ServiceUnavailable(message)
+                        if message.key == "backend.download.version_service_unreachable"));
+                assert!(!error.to_string().contains("secret"));
+                assert!(!error.to_string().contains("127.0.0.1"));
+            }));
         }
+        checks.push(tokio::spawn(async move {
+            let (url, server) = stalled_metadata_server(false).await;
+            let error = fetch_board_release(&Mutex::new(HashMap::new()), &url, "rpi5-64", "18.3")
+                .await
+                .unwrap_err();
+            server.abort();
+            let _ = server.await;
+            assert!(matches!(&error, Error::ServiceUnavailable(message)
+                    if message.key == "backend.download.mirror_unreachable"));
+            assert!(!error.to_string().contains("secret"));
+            assert!(!error.to_string().contains("127.0.0.1"));
+        }));
         for check in checks {
             check.await.unwrap();
         }
@@ -2026,34 +1943,26 @@ mod tests {
     #[tokio::test]
     async fn a_cut_off_metadata_body_blames_the_connection() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for github in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let _ = socket.read(&mut [0; 1024]).await;
-                // Fewer bytes than promised, then the connection drops
-                socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
-                    .await
-                    .unwrap();
-            });
-            let error = if github {
-                fetch_release_from_api(&url, "18.3").await.unwrap_err()
-            } else {
-                get_stable_version_from_url(&url).await.unwrap_err()
-            };
-            server.await.unwrap();
-            let expected = if github {
-                "backend.download.github_unreachable"
-            } else {
-                "backend.download.version_service_unreachable"
-            };
-            assert!(
-                matches!(&error, Error::ServiceUnavailable(message) if message.key == expected),
-                "{error:?}"
-            );
-        }
+        // The version service reads a body, so a body cut short is a lost
+        // connection. A HEAD has no body, so the mirror path has no equivalent.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 1024]).await;
+            // Fewer bytes than promised, then the connection drops
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+        });
+        let error = get_stable_version_from_url(&url).await.unwrap_err();
+        server.await.unwrap();
+        assert!(
+            matches!(&error, Error::ServiceUnavailable(message)
+                if message.key == "backend.download.version_service_unreachable"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -2061,176 +1970,143 @@ mod tests {
         // Nothing can listen on port 0, so the connection fails right away.
         // A freed ephemeral port could be taken by a parallel test's server.
         let url = "http://127.0.0.1:0/secret";
-        for github in [false, true] {
-            let error = if github {
-                fetch_release_from_api(url, "18.3").await.unwrap_err()
-            } else {
-                get_stable_version_from_url(url).await.unwrap_err()
-            };
-            let expected = if github {
-                "backend.download.github_unreachable"
-            } else {
-                "backend.download.version_service_unreachable"
-            };
-            assert!(
-                matches!(&error, Error::ServiceUnavailable(message) if message.key == expected)
-            );
+        let cache = Mutex::new(HashMap::new());
+        {
+            let error = get_stable_version_from_url(url).await.unwrap_err();
+            assert!(matches!(&error, Error::ServiceUnavailable(message)
+                    if message.key == "backend.download.version_service_unreachable"));
             assert!(!error.to_string().contains("secret"));
 
-            let mut server = mockito::Server::new_async().await;
-            let path = if github { "/tags/18.3" } else { "/" };
-            let response = server
-                .mock("GET", path)
-                .with_body("invalid json")
-                .create_async()
-                .await;
-            let error = if github {
-                fetch_release_from_api(&server.url(), "18.3")
-                    .await
-                    .unwrap_err()
-            } else {
-                get_stable_version_from_url(&server.url())
-                    .await
-                    .unwrap_err()
-            };
-            let expected = if github {
-                "backend.download.github_invalid_response"
-            } else {
-                "backend.download.version_service_invalid_response"
-            };
+            let error = fetch_board_release(&cache, url, "rpi5-64", "18.3")
+                .await
+                .unwrap_err();
             assert!(
-                matches!(&error, Error::ServiceUnavailable(message) if message.key == expected),
+                matches!(&error, Error::ServiceUnavailable(message)
+                    if message.key == "backend.download.mirror_unreachable"),
                 "{error:?}"
             );
-            response.assert_async().await;
+            assert!(!error.to_string().contains("secret"));
         }
-    }
 
-    #[test]
-    fn rate_limit_timing_uses_longest_applicable_header() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
-        headers.insert("x-ratelimit-reset", "1120".parse().unwrap());
-        headers.insert("retry-after", "180".parse().unwrap());
-        assert_eq!(rate_limit_wait(&headers, 1000), 180);
-        headers.insert("retry-after", "invalid".parse().unwrap());
-        assert_eq!(rate_limit_wait(&headers, 1000), 120);
-        assert_eq!(rate_limit_wait(&headers, 2000), 60);
-        headers.insert("x-ratelimit-remaining", "42".parse().unwrap());
-        assert_eq!(rate_limit_wait(&headers, 1000), 60);
-        headers.insert("x-ratelimit-reset", "invalid".parse().unwrap());
-        assert_eq!(rate_limit_wait(&headers, 1000), 60);
+        let mut server = mockito::Server::new_async().await;
+        let response = server
+            .mock("GET", "/")
+            .with_body("invalid json")
+            .create_async()
+            .await;
+        let error = get_stable_version_from_url(&server.url())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::ServiceUnavailable(message)
+                if message.key == "backend.download.version_service_invalid_response"),
+            "{error:?}"
+        );
+        response.assert_async().await;
+
+        // A HEAD that answers but names no size is just as unusable. A raw
+        // server, because a mock would volunteer a Content-Length of zero.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_url = format!("http://{}", listener.local_addr().unwrap());
+        let raw = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 1024];
+            let _ = socket.read(&mut buffer).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let error = fetch_board_release(&cache, &raw_url, "rpi5-64", "18.3")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::ServiceUnavailable(message)
+                if message.key == "backend.download.mirror_invalid_response"),
+            "{error:?}"
+        );
+        raw.await.unwrap();
     }
 
     #[tokio::test]
-    async fn release_rate_limits_and_forbidden_are_distinct() {
-        let mut server = mockito::Server::new_async().await;
-        for (status, remaining, body, expected) in [
-            (403, "0", "{}", "request limit"),
-            (429, "10", "not json", "request limit"),
-            (
-                403,
-                "10",
-                r#"{"message":"You have exceeded a secondary rate limit."}"#,
-                "request limit",
-            ),
-            (
-                403,
-                "10",
-                r#"{"message":"secret server detail"}"#,
-                "refused access",
-            ),
-            (404, "10", "{}", "could not provide release 18.3 (HTTP 404)"),
-        ] {
+    async fn mirror_statuses_stay_unavailable_and_keep_server_details_out() {
+        for status in [403, 404, 500, 503] {
+            let mut server = mockito::Server::new_async().await;
             let mock = server
-                .mock("GET", "/tags/18.3")
+                .mock("HEAD", "/18.3/haos_rpi5-64-18.3.img.xz")
                 .with_status(status)
-                .with_header("x-ratelimit-remaining", remaining)
-                .with_body(body)
+                .with_body(r#"{"message":"secret server detail"}"#)
                 .create_async()
                 .await;
-            let error = fetch_release_from_api(&server.url(), "18.3")
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(expected), "{error}");
-            assert!(!error.contains("secret server detail"));
-            mock.assert_async().await;
-            mock.remove_async().await;
-        }
-        let mock = server
-            .mock("GET", "/tags/18.3")
-            .with_status(403)
-            .with_header("retry-after", "121")
-            .create_async()
-            .await;
-        let error = fetch_release_from_api(&server.url(), "18.3")
+            let error = fetch_board_release(
+                &Mutex::new(HashMap::new()),
+                &server.url(),
+                "rpi5-64",
+                "18.3",
+            )
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("3 minutes"));
-        mock.assert_async().await;
+            assert!(error.contains(&format!("HTTP {status}")), "{error}");
+            assert!(!error.contains("secret server detail"));
+            mock.assert_async().await;
+        }
     }
 
     #[tokio::test]
-    async fn release_cache_reuses_success_per_version_and_retries_failures() {
+    async fn release_cache_reuses_success_per_board_and_retries_failures() {
         let mut server = mockito::Server::new_async().await;
         let url = server.url();
         let cache = Mutex::new(HashMap::new());
         let failed = server
-            .mock("GET", "/tags/18.5")
-            .with_status(429)
+            .mock("HEAD", "/18.5/haos_rpi5-64-18.5.img.xz")
+            .with_status(500)
             .expect(1)
             .create_async()
             .await;
-        assert!(fetch_cached_release(&cache, &url, &url, "18.5")
+        assert!(fetch_board_release(&cache, &url, "rpi5-64", "18.5")
             .await
             .is_err());
         failed.assert_async().await;
         failed.remove_async().await;
-        let download_url = format!("{HAOS_DOWNLOADS}/18.5/haos_rpi5-64-18.5.img.xz");
-        let digest = format!("sha256:{}", "11".repeat(32));
-        let mock = server
-            .mock("GET", "/tags/18.5")
+        let sized = server
+            .mock("HEAD", "/18.5/haos_rpi5-64-18.5.img.xz")
             .match_header("User-Agent", USER_AGENT)
-            .match_header("Accept", "application/vnd.github.v3+json")
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "tag_name": "18.5",
-                    "assets": [{
-                        "name": "haos_rpi5-64-18.5.img.xz",
-                        "size": 123,
-                        "browser_download_url": download_url,
-                        "digest": digest,
-                    }],
-                })
-                .to_string(),
-            )
+            .with_header("content-length", "123")
             .expect(1)
             .create_async()
             .await;
-        let (first, second) = tokio::join!(
-            fetch_cached_release(&cache, &url, &url, "18.5"),
-            fetch_cached_release(&cache, &url, &url, "18.5")
-        );
-        for release in [first.unwrap(), second.unwrap()] {
-            assert_eq!(release.version, "18.5");
-            let image = release.require_image("rpi5-64", ImageFormat::Raw).unwrap();
-            assert_eq!(
-                image.download_url,
-                format!("{OTA_MIRROR}/18.5/haos_rpi5-64-18.5.img.xz")
-            );
-            assert_eq!(image.digest.as_deref(), Some(digest.as_str()));
-        }
-        mock.assert_async().await;
-        let other = server
-            .mock("GET", "/tags/18.4")
+        let qcow2 = server
+            .mock("HEAD", "/18.5/haos_rpi5-64-18.5.qcow2.xz")
             .with_status(404)
             .expect(1)
             .create_async()
             .await;
-        assert!(fetch_cached_release(&cache, &url, &url, "18.4")
+        let (first, second) = tokio::join!(
+            fetch_board_release(&cache, &url, "rpi5-64", "18.5"),
+            fetch_board_release(&cache, &url, "rpi5-64", "18.5")
+        );
+        for release in [first.unwrap(), second.unwrap()] {
+            assert_eq!(release.version, "18.5");
+            let image = release.require_image("rpi5-64", ImageFormat::Raw).unwrap();
+            assert_eq!(image.size, 123);
+            assert_eq!(
+                image.download_url,
+                format!("{OTA_MIRROR}/18.5/haos_rpi5-64-18.5.img.xz")
+            );
+            assert_eq!(image.digest, None);
+        }
+        sized.assert_async().await;
+        qcow2.assert_async().await;
+        // A miss is not cached: another board of the same version asks again.
+        let other = server
+            .mock("HEAD", "/18.5/haos_ova-18.5.img.xz")
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
+        assert!(fetch_board_release(&cache, &url, "ova", "18.5")
             .await
             .is_err());
         other.assert_async().await;
@@ -2554,187 +2430,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_parse_board_from_filename() {
-        for (filename, version, suffix, expected) in [
-            (
-                "haos_rpi5-64-14.2.img.xz",
-                "14.2",
-                ".img.xz",
-                Some("rpi5-64"),
-            ),
-            (
-                "haos_generic-x86-64-14.2.img.xz",
-                "14.2",
-                ".img.xz",
-                Some("generic-x86-64"),
-            ),
-            ("haos_green-14.2.img.xz", "14.2", ".img.xz", Some("green")),
-            ("haos_ova-14.2.qcow2.xz", "14.2", ".qcow2.xz", Some("ova")),
-            (
-                "haos_generic-aarch64-14.2.qcow2.xz",
-                "14.2",
-                ".qcow2.xz",
-                Some("generic-aarch64"),
-            ),
-            ("wrong_rpi5-64-14.2.img.xz", "14.2", ".img.xz", None),
-            ("rpi5-64-14.2.img.xz", "14.2", ".img.xz", None),
-            ("haos_rpi5-64-14.2.zip", "14.2", ".img.xz", None),
-            ("haos_rpi5-64-14.2.img.xz", "14.3", ".img.xz", None),
-            ("haos_rpi4-14.2.img.xz", "99.9", ".img.xz", None),
-            ("", "14.2", ".img.xz", None),
-        ] {
-            let result = parse_board_from_filename_with_suffix(filename, version, suffix);
-            match expected {
-                Some(board) => assert_eq!(result.unwrap(), board, "{filename}"),
-                None => assert!(
-                    matches!(result, Err(Error::InvalidConfig(_))),
-                    "{filename} {version}"
-                ),
-            }
-        }
-    }
-
-    #[test]
-    fn test_parse_github_release() {
-        let release = GitHubRelease {
-            tag_name: "14.2".to_string(),
-            assets: vec![
-                GitHubAsset {
-                    name: "haos_rpi5-64-14.2.img.xz".to_string(),
-                    size: 500_000_000,
-                    browser_download_url: format!("{HAOS_DOWNLOADS}/14.2/haos_rpi5-64-14.2.img.xz"),
-                    digest: Some("sha256:00".to_string()),
-                },
-                GitHubAsset {
-                    name: "haos_ova-14.2.qcow2.xz".to_string(),
-                    size: 600_000_000,
-                    browser_download_url: format!("{HAOS_DOWNLOADS}/14.2/haos_ova-14.2.qcow2.xz"),
-                    digest: None,
-                },
-                // Should be ignored (wrong extension)
-                GitHubAsset {
-                    name: "haos_rpi5-64-14.2.img.xz.sha256".to_string(),
-                    size: 100,
-                    browser_download_url: "https://github.com/download/sha256".to_string(),
-                    digest: None,
-                },
-                // Should be ignored (not a HAOS image name)
-                GitHubAsset {
-                    name: "invalid_filename.img.xz".to_string(),
-                    size: 500_000_000,
-                    browser_download_url: "https://github.com/download/invalid.img.xz".to_string(),
-                    digest: None,
-                },
-            ],
-        };
-
-        let parsed = parse_github_release(release, "14.2").unwrap();
-        assert_eq!(parsed.version, "14.2");
-        assert_eq!(parsed.images.len(), 2);
-
-        // Check rpi5-64 image
-        let rpi_image = parsed.images.iter().find(|i| i.board == "rpi5-64").unwrap();
-        assert_eq!(rpi_image.format, ImageFormat::Raw);
-        assert_eq!(rpi_image.size, 500_000_000);
-        // [China mirror] The file is fetched from the mirror under the name
-        // the release lists, and the release's own digest is kept.
-        assert_eq!(
-            rpi_image.download_url,
-            format!("{OTA_MIRROR}/14.2/haos_rpi5-64-14.2.img.xz")
-        );
-        assert_eq!(rpi_image.digest.as_deref(), Some("sha256:00"));
-
-        // Check x86 qcow2 image
-        let x86_image = parsed.images.iter().find(|i| i.board == "ova").unwrap();
-        assert_eq!(x86_image.format, ImageFormat::Qcow2);
-        assert_eq!(x86_image.size, 600_000_000);
-    }
-
-    #[test]
-    fn release_downloads_come_only_from_the_requested_official_release() {
-        let official = |name: &str| GitHubAsset {
-            name: name.to_string(),
-            size: 1,
-            browser_download_url: format!("{HAOS_DOWNLOADS}/14.2/{name}"),
-            digest: None,
-        };
-        let parse = |tag: &str, assets| {
-            parse_github_release(
-                GitHubRelease {
-                    tag_name: tag.to_string(),
-                    assets,
-                },
-                "14.2",
-            )
-        };
-        // The log names what didn't match
-        let rejected = |result: Result<HaosRelease>, detail: &str| {
-            matches!(result, Err(Error::UnexpectedRelease(message))
-                if message.contains(detail))
-        };
-
-        // Names that would put dot segments or a query into the URL are skipped.
-        let parsed = parse(
-            "14.2",
-            vec![
-                official("haos_rpi5-64-14.2.img.xz"),
-                official("haos_../../../attacker/x-14.2.img.xz"),
-                official("haos_RPI5?x=-14.2.img.xz"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(parsed.images.len(), 1);
-        // [China mirror] The release's names come with the mirror's location
-        assert_eq!(
-            parsed.images[0].download_url,
-            format!("{OTA_MIRROR}/14.2/haos_rpi5-64-14.2.img.xz")
-        );
-
-        for url in [
-            "https://github.com/attacker/haos/releases/download/14.2/haos_rpi5-64-14.2.img.xz",
-            "https://github.com/home-assistant/operating-system/releases/download/../../../attacker/haos/releases/download/14.2/haos_rpi5-64-14.2.img.xz",
-            "https://github.com/home-assistant/operating-system/releases/download/14.1/haos_rpi5-64-14.2.img.xz",
-            "http://github.com/home-assistant/operating-system/releases/download/14.2/haos_rpi5-64-14.2.img.xz",
-        ] {
-            let mut asset = official("haos_rpi5-64-14.2.img.xz");
-            asset.browser_download_url = url.to_string();
-            let assets = vec![official("haos_ova-14.2.qcow2.xz"), asset];
-            assert!(
-                rejected(parse("14.2", assets), "haos_rpi5-64-14.2.img.xz"),
-                "{url}"
-            );
-        }
-
-        assert!(rejected(
-            parse("1.0", vec![official("haos_rpi5-64-1.0.img.xz")]),
-            "release 1.0"
-        ));
-    }
-
     #[tokio::test]
-    async fn release_lookup_rejects_versions_that_are_not_plain_numbers() {
+    async fn release_lookup_rejects_names_that_could_steer_the_mirror_url() {
+        // Nothing may even be asked: the version and the board are validated
+        // before any request to the mirror is made.
         let mut server = mockito::Server::new_async().await;
         let any_request = server
-            .mock("GET", mockito::Matcher::Any)
+            .mock("HEAD", mockito::Matcher::Any)
             .expect(0)
             .create_async()
             .await;
-        for version in [
-            "../../../../attacker/haos/releases/tags/1.0",
-            "14.2/../../x",
-            "14.2?x",
-            "14",
-            "",
-            "latest",
+        let cache = Mutex::new(HashMap::new());
+        for (board, version) in [
+            ("../../attacker", "18.3"),
+            ("rpi5-64", "../../../../attacker/haos/releases/tags/1.0"),
+            ("rpi5-64", "14.2/../../x"),
+            ("rpi5-64", "14.2?x"),
+            ("rpi5-64", "latest"),
+            ("rpi5-64", ""),
+            ("", "18.3"),
+            ("rpi5_64!", "18.3"),
         ] {
-            let error = fetch_release_from_api(&server.url(), version)
-                .await
-                .unwrap_err();
             assert!(
-                matches!(&error, Error::ServiceUnavailable(message)
-                    if message.key == "backend.download.version_service_invalid_response"),
-                "{version}"
+                fetch_board_release(&cache, &server.url(), board, version)
+                    .await
+                    .is_err(),
+                "{board} {version}"
             );
         }
         any_request.assert_async().await;
