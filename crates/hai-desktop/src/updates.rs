@@ -337,7 +337,7 @@ async fn fetch_tags(tags_api: &str) -> Result<Vec<String>, CommandError> {
         .await
         .map_err(|_| check_failed())?;
     if !response.status().is_success() {
-        return Err(check_failed());
+        return Err(rate_limited(&response).unwrap_or_else(check_failed));
     }
     let refs: Vec<Ref> = response.json().await.map_err(|_| check_failed())?;
     Ok(refs
@@ -402,6 +402,51 @@ fn read_only_volume(path: &std::path::Path) -> bool {
 fn check_failed() -> CommandError {
     CommandError::new("network", "Could not check for updates.", true)
         .with_diagnostic("update_check_failed")
+}
+
+/// GitHub answers the tags API's per-network limits with a reset time. The
+/// catalog counts minutes, so the wait rounds up to at least one.
+fn rate_limited(response: &reqwest::Response) -> Option<CommandError> {
+    if !matches!(response.status().as_u16(), 403 | 429) {
+        return None;
+    }
+    let headers = response.headers();
+    // A secondary limit says how long to wait; for the primary one, only an
+    // exhausted quota points at its reset time.
+    let seconds = match headers.get("Retry-After") {
+        Some(value) => value.to_str().ok()?.parse::<u64>().ok(),
+        None => {
+            let remaining: u64 = headers
+                .get("X-RateLimit-Remaining")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()?;
+            if remaining != 0 {
+                return None;
+            }
+            let reset: u64 = headers
+                .get("X-RateLimit-Reset")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            Some(reset.saturating_sub(now))
+        }
+    }?;
+    let minutes = (seconds / 60).max(1);
+    Some(
+        CommandError::with_message(
+            "network",
+            &hai_core::message!("backend.download.github_rate_limited", minutes = minutes),
+            true,
+        )
+        .with_diagnostic("update_check_rate_limited"),
+    )
 }
 
 /// Download the update the last check found, and verify its signature.
@@ -1029,6 +1074,30 @@ mod tests {
             .unwrap();
         assert_eq!(error.code, "network");
         assert_eq!(error.diagnostic, "update_check_failed");
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_check_hands_the_wait_to_the_catalog() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/tags/")
+            .with_status(429)
+            .with_header("Retry-After", "120")
+            .create_async()
+            .await;
+        let app = app_at("2026.11.0", &server.url());
+
+        let error = check_for_update(app.handle().clone(), tauri::Manager::state(&app))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "network");
+        assert_eq!(error.diagnostic, "update_check_rate_limited");
+        assert_eq!(
+            error.details["message_key"],
+            "backend.download.github_rate_limited"
+        );
+        assert_eq!(error.details["message_params"]["minutes"], 2);
     }
 
     #[tokio::test]
