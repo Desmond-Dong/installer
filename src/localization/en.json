@@ -717,6 +717,7 @@
   "backend.download.version_service_invalid_response": "The Home Assistant version service returned an incomplete or invalid response. Check for a network sign-in page and try again.",
   "backend.download.github_unreachable": "Cannot reach GitHub release information. Check your internet connection and try again.",
   "backend.download.github_release_unavailable": "GitHub could not provide release {version} (HTTP {status}). Try again later.",
+  "backend.download.github_rate_limited": "GitHub's request limit has been reached for this network. Wait at least {minutes, plural, one {# minute} other {# minutes}}, then try again.",
   "backend.download.mirror_unreachable": "Cannot reach the mirror that serves Home Assistant OS. Check your internet connection and try again.",
   "backend.download.mirror_release_unavailable": "The mirror could not provide version {version} for this board (HTTP {status}). Try again later.",
   "backend.download.mirror_invalid_response": "The mirror returned unexpected release information. Try again later.",

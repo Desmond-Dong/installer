@@ -1788,7 +1788,7 @@ mod tests {
         assert_eq!(selected.size, data.len() as u64);
         assert_eq!(
             selected.download_url,
-            format!("{OTA_MIRROR}/18.5/haos_rpi5-64-18.5.img.xz")
+            format!("{url}/18.5/haos_rpi5-64-18.5.img.xz")
         );
         // [China mirror] No metadata vouches for the bytes: the image carries
         // no digest, and installation relies on HTTPS and the XZ integrity
@@ -1798,13 +1798,11 @@ mod tests {
             .require_image("rpi5-64", ImageFormat::Qcow2)
             .is_err());
 
-        // The synthesized URL is the mirror's; point it at the mock to
-        // exercise the download itself.
-        let mut download = selected;
-        download.download_url = format!("{url}/18.5/haos_rpi5-64-18.5.img.xz");
+        // The synthesized URL already points at the mock: exercise the
+        // download itself.
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("image.img.xz");
-        download_image(&download, &destination, &crate::NoOpProgress)
+        download_image(&selected, &destination, &crate::NoOpProgress)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), data);
@@ -2093,7 +2091,7 @@ mod tests {
             assert_eq!(image.size, 123);
             assert_eq!(
                 image.download_url,
-                format!("{OTA_MIRROR}/18.5/haos_rpi5-64-18.5.img.xz")
+                format!("{url}/18.5/haos_rpi5-64-18.5.img.xz")
             );
             assert_eq!(image.digest, None);
         }
