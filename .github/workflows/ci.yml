@@ -15,14 +15,17 @@ on:
         description: Release channel
         type: choice
         required: true
-        options: [alpha, beta, stable]
-      # Off only while Windows signing is broken: the release then ships an
-      # unsigned Windows installer instead of failing. See
-      # docs/windows-signing.md.
-      sign-windows:
-        description: Sign the Windows installer
-        type: boolean
-        default: true
+        options: [beta, stable]
+      # The part of the last stable version this release bumps. auto takes
+      # it from the change type labels of the pull requests merged since;
+      # a part chosen by hand is used only if it's larger. The first stable
+      # release is 1.0.0 whatever is chosen.
+      bump:
+        description: Version part to bump
+        type: choice
+        required: true
+        default: auto
+        options: [auto, patch, minor, major]
   # The daily run on main only audits the dependencies, to catch advisories
   # published against what is already locked while nothing is merged.
   schedule:
@@ -103,7 +106,7 @@ jobs:
 
       - name: Install cargo-audit
         if: steps.lock.outputs.audit == 'true'
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-audit@0.23.0
 
@@ -113,14 +116,22 @@ jobs:
         # gtk3/glib macro stack Tauri needs on Linux.
         run: cargo audit --ignore RUSTSEC-2024-0370
 
-  # Picks the version of a release run from the existing version tags, once,
-  # so all build jobs use the same one even if the month changes meanwhile.
+  # Picks the version of a release run from the existing version tags and
+  # the pull requests merged since the last stable release, once, so all
+  # build jobs use the same one.
   version:
     name: Pick the release version
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
+    # With the shell named, its steps run with pipefail too, so a failed
+    # request or script in a pipeline fails the release instead of leaving
+    # it a partial list of pull requests or an empty version.
+    defaults:
+      run:
+        shell: bash
     outputs:
       version: ${{ steps.next.outputs.version }}
       prerelease: ${{ steps.next.outputs.prerelease }}
@@ -128,8 +139,7 @@ jobs:
     steps:
       # The release targets the commit this run builds, so it has to be one
       # that went through review on main and not one on a feature branch.
-      # Anyone with write access may release an alpha; betas and stable
-      # releases are for admins. The build and release jobs wait for this
+      # Only admins may release. The build and release jobs wait for this
       # job, so nothing is built if either check fails. Publishing is limited
       # separately, by the tag rulesets.
       - name: Check the run is on main
@@ -143,21 +153,43 @@ jobs:
 
       # The triggering actor, not the actor: a re-run is checked against
       # whoever re-ran it.
-      - name: Check who may release this channel
-        if: inputs.channel != 'alpha'
+      - name: Check who may release
         env:
-          CHANNEL: ${{ inputs.channel }}
           GH_TOKEN: ${{ github.token }}
         run: |
           role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_TRIGGERING_ACTOR/permission" --jq .role_name)
           if [[ "$role" != admin ]]; then
-            echo "::error::Only admins may release a $CHANNEL; $GITHUB_TRIGGERING_ACTOR has the $role role"
+            echo "::error::Only admins may release; $GITHUB_TRIGGERING_ACTOR has the $role role"
             exit 1
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: List the version tags
+        id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name' > "$RUNNER_TEMP/tags"
+          last=$(node scripts/next-version.mjs last-stable < "$RUNNER_TEMP/tags")
+          echo "last-stable=$last" | tee -a "$GITHUB_OUTPUT"
+
+      # Pull requests are squash-merged, so each commit on main since the
+      # last stable release is one pull request. Before the first stable
+      # release there is nothing to read: that release is 1.0.0.
+      - name: Read the pull requests since the last stable release
+        if: steps.tags.outputs.last-stable != ''
+        env:
+          LAST_STABLE: ${{ steps.tags.outputs.last-stable }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$LAST_STABLE...$GITHUB_SHA?per_page=100" --jq '.commits[].sha' |
+            while read -r sha; do
+              gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" |
+                jq -c --arg sha "$sha" '{sha: $sha, pulls: [.[] | select(.merged_at != null and .base.ref == "main") | {number, labels: [.labels[].name]}]}'
+            done > "$RUNNER_TEMP/commits"
 
       # A draft has no tag until it's published, so another run on its
       # channel before that gets the same version again, and the release job
@@ -166,17 +198,26 @@ jobs:
         id: next
         env:
           CHANNEL: ${{ inputs.channel }}
-          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name' > "$RUNNER_TEMP/tags"
-          node scripts/next-version.mjs "$CHANNEL" < "$RUNNER_TEMP/tags" | tee -a "$GITHUB_OUTPUT"
+          touch "$RUNNER_TEMP/commits"
+          node scripts/release-bump.mjs "$BUMP" < "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/bump"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/bump"
+          bump=$(sed -n 's/^bump=//p' "$RUNNER_TEMP/bump")
+          node scripts/next-version.mjs "$CHANNEL" "$bump" < "$RUNNER_TEMP/tags" | tee -a "$GITHUB_OUTPUT"
 
       - name: Summarize
         env:
           VERSION: ${{ steps.next.outputs.version }}
           PREVIOUS: ${{ steps.next.outputs.previous }}
+          LAST_STABLE: ${{ steps.tags.outputs.last-stable }}
+          BUMP: ${{ steps.next.outputs.bump }}
+          REASON: ${{ steps.next.outputs.reason }}
         run: |
           echo "Releasing **$VERSION** from \`$GITHUB_SHA\`, with changes since ${PREVIOUS:-the release GitHub picks}." >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$LAST_STABLE" ]]; then
+            echo "It's a $BUMP release after $LAST_STABLE: $REASON." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   zizmor:
     name: Lint GitHub Actions
@@ -290,7 +331,7 @@ jobs:
 
       - name: Install cargo-shear
         if: runner.os == 'Linux'
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-shear
 
@@ -517,7 +558,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: runner.os == 'Linux'
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-llvm-cov
 
@@ -747,8 +788,7 @@ jobs:
     # on every platform, with the update key from the same environment.
     #
     # The Windows build of main and of releases is signed too, but not here:
-    # it only compiles, and hands the result to the sign-windows job. A
-    # release run with sign-windows off bundles it here, unsigned.
+    # it only compiles, and hands the result to the sign-windows job.
     #
     # [China mirror] This branch has no Apple or Azure credentials, so only
     # main's builds deploy to the environment or sign; everything else here,
@@ -758,11 +798,15 @@ jobs:
       BUILD_TARGET: ${{ matrix.target }}
       BUNDLE_DIR: target/${{ matrix.target }}/release/bundle
       SIGN_MACOS: ${{ matrix.os == 'macos-latest' && github.ref == 'refs/heads/main' }}
-      SIGN_WINDOWS: ${{ matrix.os == 'windows-latest' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.sign-windows) }}
+      SIGN_WINDOWS: ${{ matrix.os == 'windows-latest' && github.ref == 'refs/heads/main' }}
       SIGN_UPDATES: ${{ github.event_name == 'workflow_dispatch' }}
       # Bundles hai-live, the program on the live USB stick. Only release
       # builds use it, so other builds don't need hai-live built first.
       LIVE_USB_CONFIG: crates/hai-desktop/tauri.live-usb.conf.json
+      # With CI=true, Tauri skips the Finder script that lays out the DMG
+      # window, and the DMG opens without its background and icon positions.
+      # The macOS runners have a desktop session the script can run in.
+      TAURI_BUNDLER_DMG_IGNORE_CI: true
     strategy:
       fail-fast: false
       matrix:
@@ -950,6 +994,18 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
 
+      # The AppImage bundler runs patchelf on bundled programs. hai-live has to
+      # come through unchanged, or the live stick can't start it (see
+      # .cargo/config.toml).
+      - name: Check that the AppImage carries hai-live unchanged
+        if: runner.os == 'Linux'
+        run: |
+          appimage=("$GITHUB_WORKSPACE/$BUNDLE_DIR"/appimage/*.AppImage)
+          cd "$RUNNER_TEMP"
+          "${appimage[0]}" --appimage-extract 'usr/lib/Home Assistant Installer/hai-live' > /dev/null
+          cmp 'squashfs-root/usr/lib/Home Assistant Installer/hai-live' \
+            "$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/hai-live"
+
       # Tauri skips signing when APPLE_CERTIFICATE is missing and silently
       # skips notarization when the API key is, so check up front rather than
       # upload an unsigned DMG from main.
@@ -1109,7 +1165,7 @@ jobs:
     needs: build
     # [China mirror] Only main has the Azure credentials; China's Windows
     # installer stays unsigned.
-    if: ${{ !cancelled() && needs.build.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.sign-windows)) && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: windows-latest
     environment: release
     permissions:
@@ -1221,8 +1277,7 @@ jobs:
 
   # A release run releases the installers the build and sign-windows jobs
   # produced in this same run, once every other job has passed, as a draft
-  # that someone finishes and publishes by hand (an alpha anyone with write
-  # access, a beta or stable release an admin); until then nobody without
+  # that an admin finishes and publishes by hand; until then nobody without
   # write access can see it.
   release:
     name: Release
@@ -1257,15 +1312,14 @@ jobs:
       artifact-metadata: write
     steps:
       # Every job above has to have passed. None may be skipped: a release
-      # without translations would be English only. The only exception is
-      # sign-windows, which is skipped when the run was started with
-      # sign-windows off.
+      # without translations would be English only, and one without
+      # sign-windows would have no Windows installer.
       - name: Check every job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
           # [China mirror] No Azure credentials here, so the Windows
           # installer is unsigned and its signing job is skipped.
-          SIGN_WINDOWS: ${{ github.ref == 'refs/heads/main' && inputs.sign-windows }}
+          SIGN_WINDOWS: ${{ github.ref == 'refs/heads/main' }}
         run: |
           if [[ "$SIGN_WINDOWS" != true ]]; then
             echo "::warning::Windows signing is off: the Windows installer of this release is unsigned"
@@ -1357,7 +1411,7 @@ jobs:
           SCREENSHOTS: ${{ runner.temp }}/flow-screenshots-${{ needs.version.outputs.version }}.zip
           # [China mirror] No Azure credentials here, so the notes say the
           # Windows installer is unsigned.
-          SIGN_WINDOWS: ${{ github.ref == 'refs/heads/main' && inputs.sign-windows }}
+          SIGN_WINDOWS: ${{ github.ref == 'refs/heads/main' }}
           SIGNED_NOTES: >-
             **Windows:** the installer is signed by the Open Home Foundation.
             Microsoft Defender SmartScreen may still warn about a new release
