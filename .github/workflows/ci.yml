@@ -774,12 +774,16 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     # Only release runs have a version job, and only main syncs translations;
-    # elsewhere they're skipped.
-    needs: [version, translations]
-    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.version.result == 'success' || needs.version.result == 'skipped') && (needs.translations.result == 'success' || needs.translations.result == 'skipped') }}
+    # elsewhere they're skipped. A release run also has the draft release to
+    # upload to.
+    needs: [version, translations, release-draft]
+    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.version.result == 'success' || needs.version.result == 'skipped') && (needs.translations.result == 'success' || needs.translations.result == 'skipped') && (needs.release-draft.result == 'success' || needs.release-draft.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
+    # [China mirror] contents: write lets a release run upload its installers
+    # straight to the draft release as soon as they are built (see the upload
+    # step below), instead of handing them to the release job as artifacts.
     permissions:
-      contents: read
+      contents: write
     # The macOS builds of main and of releases are signed and notarized, so
     # the DMG they upload can be opened without Gatekeeper warnings. The Apple
     # credentials live in the protected `release` environment, which only main
@@ -1123,12 +1127,67 @@ jobs:
         if: always() && env.SIGN_MACOS == 'true'
         run: rm -f "$RUNNER_TEMP/AuthKey.p8"
 
+      # [China mirror] A release run uploads its installers, updates and
+      # signatures straight to the draft release (made by the release-draft
+      # job), one platform at a time as each build finishes: a build that
+      # dies, say queued out for a macOS runner, then only leaves its own
+      # platform out of the release instead of failing the release with it.
+      # --clobber replaces the asset of an earlier attempt. Like the artifact
+      # upload below, it fails if any expected bundle format is missing.
+      - name: Upload the installers to the draft release
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          shopt -s nullglob
+          files=()
+          expect_one() {
+            local what=$1
+            shift
+            local matches=("$@")
+            if (( ${#matches[@]} != 1 )); then
+              echo "::error::Expected exactly one $what, found ${#matches[@]}: ${matches[*]}"
+              exit 1
+            fi
+            echo "Uploading $(basename "${matches[0]}")"
+            files+=("${matches[0]}")
+          }
+          case "$RUNNER_OS" in
+            Linux)
+              expect_one deb "$BUNDLE_DIR"/deb/*.deb
+              expect_one rpm "$BUNDLE_DIR"/rpm/*.rpm
+              expect_one AppImage "$BUNDLE_DIR"/appimage/*.AppImage
+              if [[ "$SIGN_UPDATES" == true ]]; then
+                expect_one deb signature "$BUNDLE_DIR"/deb/*.deb.sig
+                expect_one rpm signature "$BUNDLE_DIR"/rpm/*.rpm.sig
+                expect_one AppImage signature "$BUNDLE_DIR"/appimage/*.AppImage.sig
+              fi
+              ;;
+            macOS)
+              expect_one DMG "$BUNDLE_DIR"/dmg/*.dmg
+              if [[ "$SIGN_UPDATES" == true ]]; then
+                expect_one update "$BUNDLE_DIR"/macos/*.app.tar.gz
+                expect_one update signature "$BUNDLE_DIR"/macos/*.app.tar.gz.sig
+              fi
+              ;;
+            Windows)
+              expect_one installer "$BUNDLE_DIR"/nsis/*.exe
+              if [[ "$SIGN_UPDATES" == true ]]; then
+                expect_one installer signature "$BUNDLE_DIR"/nsis/*.exe.sig
+              fi
+              ;;
+          esac
+          gh release upload "$VERSION" "${files[@]}" --clobber
+
       # Uploads every installer as its own artifact, named after the file
       # itself, unarchived so users download the installer directly instead
       # of a zip. Fails if any expected bundle format is missing. A release
       # run's updates and signatures go up the same way.
       - name: Upload installers
-        if: env.SIGN_WINDOWS != 'true'
+        if: env.SIGN_WINDOWS != 'true' && github.event_name != 'workflow_dispatch'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -1275,10 +1334,72 @@ jobs:
             ).href)
             await uploadInstallers({core, glob})
 
+  # [China mirror] A release run creates its draft up front, so the build
+  # jobs can upload their installers to it directly as each one finishes,
+  # instead of the release job gathering artifacts and creating the draft
+  # with every installer at once. A draft of the same version from this same
+  # commit is reused, and the build jobs replace its assets one by one; a
+  # draft from another commit is replaced as a whole, so its assets always
+  # match the commit it targets.
+  release-draft:
+    name: Draft the release
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.version.result == 'success' }}
+    needs: [version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Two release runs at once would both find no draft and create two.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+          PREVIOUS: ${{ needs.version.outputs.previous }}
+          # [China mirror] No Azure credentials on this branch, so the notes
+          # always say the Windows installer is unsigned.
+          RELEASE_NOTES: >-
+            **Windows:** the installer of this release is not signed.
+            Microsoft Defender SmartScreen warns about it and names no
+            publisher. Choose **More info**, then choose **Run anyway**.
+        run: |
+          if gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --silent 2>/dev/null; then
+            echo "::error::The tag $VERSION already exists"
+            exit 1
+          fi
+          if view=$(gh release view "$VERSION" --json isDraft,targetCommitish 2>/dev/null); then
+            if [[ "$(jq -r .isDraft <<< "$view")" != true ]]; then
+              echo "::error::The release $VERSION is already published"
+              exit 1
+            fi
+            if [[ "$(jq -r .targetCommitish <<< "$view")" == "$GITHUB_SHA" ]]; then
+              echo "Reusing this run's draft of $VERSION"
+              exit 0
+            fi
+            echo "Replacing the draft of $VERSION, which another commit made"
+            gh release delete "$VERSION" --yes
+          fi
+          args=(--draft --target "$GITHUB_SHA" --title "$VERSION" --generate-notes --notes "$RELEASE_NOTES")
+          if [[ "$PRERELEASE" == true ]]; then
+            args+=(--prerelease)
+          fi
+          if [[ -n "$PREVIOUS" ]]; then
+            args+=(--notes-start-tag "$PREVIOUS")
+          fi
+          gh release create "$VERSION" "${args[@]}"
+
   # A release run releases the installers the build and sign-windows jobs
   # produced in this same run, once every other job has passed, as a draft
   # that an admin finishes and publishes by hand; until then nobody without
   # write access can see it.
+  # [China mirror] The draft already exists by then (release-draft made it,
+  # the build jobs filled it with their installers as they finished); this
+  # job adds the update manifest and the screenshots, and releases whatever
+  # platforms made it, leaving cancelled builds' platforms out.
   release:
     name: Release
     # Without !cancelled(), a job that failed or was skipped anywhere upstream
@@ -1302,6 +1423,7 @@ jobs:
       - merge-flow-screenshots
       - test-backend
       - translations
+      - release-draft
       - build
       - sign-windows
     runs-on: ubuntu-latest
@@ -1314,6 +1436,10 @@ jobs:
       # Every job above has to have passed. None may be skipped: a release
       # without translations would be English only, and one without
       # sign-windows would have no Windows installer.
+      # [China mirror] A job the runner queue cancelled (abandoned), or one
+      # that was skipped, only leaves its platform's installers out of the
+      # release, which the build jobs uploaded as they finished. Only a job
+      # that failed on its own still stops the release here.
       - name: Check every job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -1328,19 +1454,27 @@ jobs:
           # [China mirror] The translation sync only runs on main, and this
           # branch keeps its Chinese catalog in the tree, so a skipped sync
           # is expected here.
-          jq -r 'to_entries[] | select(.value.result != "success" and (.key != "translations" or .value.result != "skipped")) | "::error::Not releasing: \(.key) \(.value.result)"' <<< "$NEEDS"
-          jq -e 'to_entries | all(.[]; .value.result == "success" or (.key == "translations" and .value.result == "skipped"))' <<< "$NEEDS" > /dev/null
+          jq -r 'to_entries[]
+                 | select(.value.result != "success" and (.key != "translations" or .value.result != "skipped"))
+                 | if .value.result == "abandoned" or .value.result == "cancelled" or .value.result == "skipped"
+                   then "::warning::Releasing without \(.key): \(.value.result)"
+                   else "::error::Not releasing: \(.key) \(.value.result)"
+                   end' <<< "$NEEDS"
+          jq -e 'to_entries | all(.[]; .value.result == "success" or .value.result == "abandoned" or .value.result == "cancelled" or .value.result == "skipped" or (.key == "translations" and .value.result == "skipped"))' <<< "$NEEDS" > /dev/null
 
-      # The installers were uploaded unarchived, so each one downloads as the
-      # file itself. Each artifact is named after its installer, which starts
-      # with the product name; the pattern leaves out anything else in the
-      # run, like the Playwright report of a failed attempt that was re-run.
-      - name: Download installers
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: ${{ runner.temp }}/installers
-          pattern: Home Assistant Installer*
-          merge-multiple: true
+      # [China mirror] The build jobs uploaded the installers straight to the
+      # draft, so the manifest is written from the release's own assets,
+      # named as GitHub stores them (dots for the spaces). Only the
+      # signatures are read; the rest just have to be there by name.
+      - name: Download the release's installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir "$RUNNER_TEMP/installers"
+          gh release download "$VERSION" --dir "$RUNNER_TEMP/installers" --clobber
+          ls -l "$RUNNER_TEMP/installers"
 
       - name: Download flow screenshots
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1354,20 +1488,21 @@ jobs:
 
       # latest.json tells installers where the update for their platform is,
       # and its signature; the update check finds it by the release's tag.
-      # GitHub would turn the spaces in the file names into dots on upload,
-      # so they get those names first, for latest.json to point at.
+      # [China mirror] A platform whose build was cancelled has no assets on
+      # the release, and --allow-missing then leaves its updates out of the
+      # manifest instead of failing it; a manifest with no platform at all
+      # is still refused, since it updates nothing.
       - name: Write the update manifest
         env:
           VERSION: ${{ needs.version.outputs.version }}
           INSTALLERS: ${{ runner.temp }}/installers
         run: |
-          shopt -s nullglob
-          for file in "$INSTALLERS"/*\ *; do
-            name=$(basename "$file")
-            mv "$file" "$INSTALLERS/${name// /.}"
-          done
-          node scripts/updater-manifest.mjs "$GITHUB_REPOSITORY" "$VERSION" "$INSTALLERS" > "$RUNNER_TEMP/latest.json"
+          node scripts/updater-manifest.mjs --allow-missing "$GITHUB_REPOSITORY" "$VERSION" "$INSTALLERS" > "$RUNNER_TEMP/latest.json"
           cat "$RUNNER_TEMP/latest.json"
+          if [[ "$(jq '.platforms | length' "$RUNNER_TEMP/latest.json")" == 0 ]]; then
+            echo "::error::No installer made it onto the release; there is nothing to update to"
+            exit 1
+          fi
           mv "$RUNNER_TEMP/latest.json" "$INSTALLERS/latest.json"
 
       # Provenance for every installer, tying it to this workflow run and
@@ -1392,60 +1527,24 @@ jobs:
           fi
           zip -rq "$RUNNER_TEMP/flow-screenshots-$VERSION.zip" .
 
-      # The release targets the commit this run built, and GitHub creates the
-      # tag on it when someone publishes the draft. The tag rulesets decide
-      # who may create which tag, and so who may publish which release. A
-      # draft of the same version from an earlier run, like a re-run of this
-      # one or of a run that failed after creating its draft, is replaced as a
-      # whole, so its notes and assets always match the commit it targets. The
-      # notes are GitHub's generated notes, grouped by .github/release.yml,
-      # after the text in RELEASE_NOTES.
-      - name: Create the release
+      # [China mirror] The draft already exists: release-draft created it, and
+      # the build jobs uploaded their installers to it as they finished. This
+      # adds the update manifest and the flow screenshots, which only make
+      # sense now that whatever installers survived are on the release.
+      - name: Upload the update manifest and the screenshots
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
-          PRERELEASE: ${{ needs.version.outputs.prerelease }}
-          PREVIOUS: ${{ needs.version.outputs.previous }}
           INSTALLERS: ${{ runner.temp }}/installers
           SCREENSHOTS: ${{ runner.temp }}/flow-screenshots-${{ needs.version.outputs.version }}.zip
-          # [China mirror] No Azure credentials here, so the notes say the
-          # Windows installer is unsigned.
-          SIGN_WINDOWS: ${{ github.ref == 'refs/heads/main' }}
-          SIGNED_NOTES: >-
-            **Windows:** the installer is signed by the Open Home Foundation.
-            Microsoft Defender SmartScreen may still warn about a new release
-            while it builds up reputation. Choose **More info**, check that
-            the publisher is the Open Home Foundation, then choose **Run
-            anyway**.
-          UNSIGNED_NOTES: >-
-            **Windows:** the installer of this release is not signed.
-            Microsoft Defender SmartScreen warns about it and names no
-            publisher. Choose **More info**, then choose **Run anyway**.
         run: |
-          if [[ "$SIGN_WINDOWS" == true ]]; then
-            RELEASE_NOTES=$SIGNED_NOTES
+          files=("$INSTALLERS/latest.json")
+          if [[ -f "$SCREENSHOTS" ]]; then
+            files+=("$SCREENSHOTS")
           else
-            RELEASE_NOTES=$UNSIGNED_NOTES
+            echo "::warning::No flow screenshots to attach"
           fi
-          if gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --silent 2>/dev/null; then
-            echo "::error::The tag $VERSION already exists"
-            exit 1
-          fi
-          if draft=$(gh release view "$VERSION" --json isDraft --jq .isDraft 2>/dev/null); then
-            if [[ "$draft" != true ]]; then
-              echo "::error::The release $VERSION is already published"
-              exit 1
-            fi
-            echo "Replacing the existing draft of $VERSION"
-            gh release delete "$VERSION" --yes
-          fi
-
-          args=(--draft --target "$GITHUB_SHA" --title "$VERSION" --generate-notes --notes "$RELEASE_NOTES")
-          if [[ "$PRERELEASE" == true ]]; then
-            args+=(--prerelease)
-          fi
-          if [[ -n "$PREVIOUS" ]]; then
-            args+=(--notes-start-tag "$PREVIOUS")
-          fi
-          gh release create "$VERSION" "${args[@]}" "$INSTALLERS"/* "$SCREENSHOTS"
+          gh release upload "$VERSION" "${files[@]}" --clobber
+          echo "The release's assets:"
+          gh release view "$VERSION" --json assets --jq '.assets[].name'

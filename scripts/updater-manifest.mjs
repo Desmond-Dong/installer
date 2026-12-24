@@ -20,12 +20,26 @@ const PLATFORMS = [
   [["linux-x86_64-appimage"], /_amd64\.AppImage$/],
 ];
 
-export function updaterManifest(repository, version, files, now = new Date()) {
+export function updaterManifest(
+  repository,
+  version,
+  files,
+  now = new Date(),
+  // [China mirror] A partial release leaves whole platforms out, and the
+  // manifest then omits their updates instead of failing the release.
+  { allowMissing = false } = {}
+) {
   const names = Object.keys(files);
   const platforms = {};
   for (const [keys, pattern] of PLATFORMS) {
     const matches = names.filter((name) => pattern.test(name));
     if (matches.length !== 1) {
+      if (allowMissing && matches.length === 0) {
+        console.warn(
+          `::warning::no update for ${keys.join(", ")}; leaving it out of the manifest`
+        );
+        continue;
+      }
       throw new Error(
         `Expected exactly one update for ${keys.join(", ")}, found ${matches.length}: ${matches.join(", ")}`
       );
@@ -37,6 +51,12 @@ export function updaterManifest(repository, version, files, now = new Date()) {
     }
     const signature = files[`${name}.sig`];
     if (!signature) {
+      if (allowMissing) {
+        console.warn(
+          `::warning::${name} has no signature; leaving it out of the manifest`
+        );
+        continue;
+      }
       throw new Error(`${name} has no signature`);
     }
     const update = {
@@ -49,7 +69,10 @@ export function updaterManifest(repository, version, files, now = new Date()) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [repository, version, dir] = process.argv.slice(2);
+  const allowMissing = process.argv.includes("--allow-missing");
+  const [repository, version, dir] = process.argv
+    .slice(2)
+    .filter((argument) => argument !== "--allow-missing");
   try {
     // Only the signatures are read: the updater needs their text
     const files = Object.fromEntries(
@@ -63,7 +86,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         ])
     );
     console.log(
-      JSON.stringify(updaterManifest(repository, version, files), null, 2)
+      JSON.stringify(
+        updaterManifest(repository, version, files, new Date(), {
+          allowMissing,
+        }),
+        null,
+        2
+      )
     );
   } catch (error) {
     console.error(`::error::${error.message}`);

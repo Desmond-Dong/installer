@@ -103,6 +103,36 @@ test("refuses names GitHub would change on upload", () => {
   );
 });
 
+test("leaves missing platforms out when asked", () => {
+  const files = releaseFiles();
+  delete files["Home.Assistant.Installer.app.tar.gz"];
+  delete files[`Home.Assistant.Installer_${VERSION}_amd64.deb`];
+  delete files[`Home.Assistant.Installer-${VERSION}-1.x86_64.rpm`];
+  const manifest = updaterManifest(
+    "home-assistant/installer",
+    VERSION,
+    files,
+    NOW,
+    { allowMissing: true }
+  );
+  assert.deepEqual(Object.keys(manifest.platforms), [
+    "windows-x86_64-nsis",
+    "linux-x86_64-appimage",
+  ]);
+});
+
+test("still refuses a duplicated update when asked to allow missing ones", () => {
+  const twice = releaseFiles();
+  twice["Old.app.tar.gz"] = "";
+  assert.throws(
+    () =>
+      updaterManifest("home-assistant/installer", VERSION, twice, NOW, {
+        allowMissing: true,
+      }),
+    /exactly one update for darwin-aarch64-app, darwin-x86_64-app, found 2/
+  );
+});
+
 test("prints the manifest of the files in a directory", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-manifest-"));
   try {
@@ -133,6 +163,16 @@ test("prints the manifest of the files in a directory", () => {
     );
     assert.equal(failed.status, 1);
     assert.match(failed.stderr, /::error::.*has no signature/);
+
+    const allowed = spawnSync(
+      process.execPath,
+      [script, "--allow-missing", "home-assistant/installer", VERSION, dir],
+      { encoding: "utf8" }
+    );
+    assert.equal(allowed.status, 0, allowed.stderr);
+    const allowedManifest = JSON.parse(allowed.stdout);
+    assert.ok(!("darwin-aarch64-app" in allowedManifest.platforms));
+    assert.ok("linux-x86_64-rpm" in allowedManifest.platforms);
 
     const missing = spawnSync(
       process.execPath,
