@@ -1161,22 +1161,22 @@ jobs:
               expect_one rpm "$BUNDLE_DIR"/rpm/*.rpm
               expect_one AppImage "$BUNDLE_DIR"/appimage/*.AppImage
               if [[ "$SIGN_UPDATES" == true ]]; then
-                expect_one deb signature "$BUNDLE_DIR"/deb/*.deb.sig
-                expect_one rpm signature "$BUNDLE_DIR"/rpm/*.rpm.sig
-                expect_one AppImage signature "$BUNDLE_DIR"/appimage/*.AppImage.sig
+                expect_one "deb signature" "$BUNDLE_DIR"/deb/*.deb.sig
+                expect_one "rpm signature" "$BUNDLE_DIR"/rpm/*.rpm.sig
+                expect_one "AppImage signature" "$BUNDLE_DIR"/appimage/*.AppImage.sig
               fi
               ;;
             macOS)
               expect_one DMG "$BUNDLE_DIR"/dmg/*.dmg
               if [[ "$SIGN_UPDATES" == true ]]; then
                 expect_one update "$BUNDLE_DIR"/macos/*.app.tar.gz
-                expect_one update signature "$BUNDLE_DIR"/macos/*.app.tar.gz.sig
+                expect_one "update signature" "$BUNDLE_DIR"/macos/*.app.tar.gz.sig
               fi
               ;;
             Windows)
               expect_one installer "$BUNDLE_DIR"/nsis/*.exe
               if [[ "$SIGN_UPDATES" == true ]]; then
-                expect_one installer signature "$BUNDLE_DIR"/nsis/*.exe.sig
+                expect_one "installer signature" "$BUNDLE_DIR"/nsis/*.exe.sig
               fi
               ;;
           esac
@@ -1429,6 +1429,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # [China mirror] To read every job's result in the gate step.
+      actions: read
       id-token: write
       attestations: write
       artifact-metadata: write
@@ -1439,28 +1441,45 @@ jobs:
       # [China mirror] A job the runner queue cancelled (abandoned), or one
       # that was skipped, only leaves its platform's installers out of the
       # release, which the build jobs uploaded as they finished. Only a job
-      # that failed on its own still stops the release here.
+      # that failed on its own still stops the release here. The results are
+      # read per job from the run: in `needs`, a matrix job with one leg
+      # cancelled and another failed reads as abandoned, hiding the failure.
       - name: Check every job passed
         env:
-          NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           # [China mirror] No Azure credentials here, so the Windows
           # installer is unsigned and its signing job is skipped.
           SIGN_WINDOWS: ${{ github.ref == 'refs/heads/main' }}
         run: |
           if [[ "$SIGN_WINDOWS" != true ]]; then
             echo "::warning::Windows signing is off: the Windows installer of this release is unsigned"
-            NEEDS=$(jq 'del(.["sign-windows"])' <<< "$NEEDS")
           fi
-          # [China mirror] The translation sync only runs on main, and this
-          # branch keeps its Chinese catalog in the tree, so a skipped sync
-          # is expected here.
-          jq -r 'to_entries[]
-                 | select(.value.result != "success" and (.key != "translations" or .value.result != "skipped"))
-                 | if .value.result == "abandoned" or .value.result == "cancelled" or .value.result == "skipped"
-                   then "::warning::Releasing without \(.key): \(.value.result)"
-                   else "::error::Not releasing: \(.key) \(.value.result)"
-                   end' <<< "$NEEDS"
-          jq -e 'to_entries | all(.[]; .value.result == "success" or .value.result == "abandoned" or .value.result == "cancelled" or .value.result == "skipped" or (.key == "translations" and .value.result == "skipped"))' <<< "$NEEDS" > /dev/null
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --paginate \
+            --jq '.jobs[] | select(.name != "Release") | "\(.conclusion // "running")\t\(.name)"' > "$RUNNER_TEMP/jobs.txt"
+          status=0
+          while IFS=$'\t' read -r conclusion name; do
+            case "$conclusion" in
+              success) ;;
+              # [China mirror] The translation sync only runs on main, and
+              # this branch keeps its Chinese catalog in the tree, so a
+              # skipped sync is expected here.
+              skipped)
+                case "$name" in
+                  "Sync translations"|"Sign (x86_64-pc-windows-msvc)") ;;
+                  *) echo "::warning::Releasing without $name: skipped" ;;
+                esac
+                ;;
+              cancelled|abandoned)
+                echo "::warning::Releasing without $name: $conclusion"
+                ;;
+              *)
+                echo "::error::Not releasing: $name $conclusion"
+                status=1
+                ;;
+            esac
+          done < "$RUNNER_TEMP/jobs.txt"
+          exit "$status"
 
       # [China mirror] The build jobs uploaded the installers straight to the
       # draft, so the manifest is written from the release's own assets,
