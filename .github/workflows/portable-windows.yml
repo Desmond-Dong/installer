@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node, Rust and install
-        uses: ./.github/actions/setup
+        uses: $/.github/actions/setup
         with:
           rust: true
           rust-targets: x86_64-pc-windows-msvc,x86_64-unknown-linux-musl
